@@ -6,7 +6,7 @@
 
 **Tech Stack:** Python 3.12（`~/miniconda3/envs/ai-sprint/bin/python3.12`）、oandapyV20、numpy/pandas、scikit-learn、PyYAML、pytest。
 
-**状态：** PLAN · v1.3 · P1/P2/P3 已落地（2026-11-29，见 §7/§7.1/§7.2；P3 为纯计算 + 影子，执行链接入待批准）；P4 待批准
+**状态：** PLAN · v1.4 · P1/P2/P3 已落地（2026-11-29，见 §7/§7.1/§7.2；P3 为纯计算 + 影子，执行链接入待批准）；已 rebase 合并上游 Step 3a（`b915e33`），P2 缺口实现收为 `router_v115_overlay.py` 覆盖层；P4 待批准
 **日期：** 2026-11-29
 **性质：** 分析 + 实施计划。本文档本身不改交易代码；标注 `implemented`（已在代码中）/ `observed`（日志观察到）/ `proposed`（拟新增）。生产路径改动按 `docs/Development_plan.md` 纪律：先契约批准，再动代码。
 
@@ -367,14 +367,17 @@ Owner 口径：**实盘为主，影子日志只是分析副产品**。本轮交�
 
 | 交付物 | 内容 | 验证 |
 |---|---|---|
-| `global_portfolio_router_v1_1_5.py` | gross 风险单位帽（默认 3.0/货币同向）；`coverage_gate`（pair 数 + 主要货币覆盖，顺序/并行统一调用）；`correlation_strict`（<20 根或 NaN → `CORR_DATA_MISSING` 阻断，fail-closed）；`cost_score_h1`；Z-score `max(std,1e-6)`；时间 EMA 默认开；`size_units_fx` 换算接口预留；`shadow_arbitration()` 对照记录 | `tests/test_router_v115_gaps.py` 14 passed |
-| `utils/router_adapter.py` | v3 信号 dict → `SignalCandidate`；`strength_score` 常量映射 [0,1]；RR 不并入 raw；缺失字段中性默认 | `tests/test_router_p2_modules.py` 12 passed |
+| 主干 `global_portfolio_router_v1_1_5.py`（上游 Step 3a `b915e33`）+ `router_shadow_bridge.py` | 主干：gross/net 暴露帽、覆盖闸、H1 相关性守卫、H1 成本分、WLS slope、ShadowEngine/MetaController；`ROUTER_SHADOW` 默认 off 的只读桥 `run_shadow()`（只写对照 JSONL，不发单、不改 runner 状态） | 上游 `tests/test_router_shadow_bridge.py` 15 passed |
+| `router_v115_overlay.py`（P2 缺口补齐覆盖层，挂主干 dataclass） | `coverage_gate`（pair 数 + 主要货币覆盖）；`correlation_strict`（<20 根或 NaN → `CORR_DATA_MISSING`，fail-closed）；`cost_score_h1`；`size_units_fx` 换算接口预留；`RouterV115.select_best_trade`（gross 帽 3.0、Z-score `max(std,1e-6)`、时间 EMA 默认开）；`shadow_arbitration()` 对照记录 | `tests/test_router_v115_gaps.py` 14 passed（主干 + 覆盖层合成数据） |
+| `utils/router_adapter.py` | v3 信号 dict → 主干 `SignalCandidate`；`strength_score` 常量映射 [0,1]；RR 不并入 raw；缺失字段中性默认（主干优先导入，旧 v1.1.4 仅本地回退） | `tests/test_router_p2_modules.py` 12 passed |
 | `utils/router_counterfactual.py` | 反事实 JSONL 记录；统一 SL/TP/TIMEOUT 离线结算 R；分组汇总（样本 <30 只观察） | 同上 12 passed |
-| `scheduled_runner_v3.py` | 篮子选出后：影子仲裁记录 `logs/router_shadow_*.jsonl`；未入选候选写 `logs/router_cf_*.jsonl`（含 entry/sl/tp/拒绝理由/router_best）；整段 try/except，不影响下单与排序 | 相邻 runner 回归 45 passed；编译通过 |
+| `scheduled_runner_v3.py` | 篮子选出后：overlay 影子仲裁写 `logs/router_shadow_*.jsonl`；未入选候选写 `logs/router_cf_*.jsonl`（含 entry/sl/tp/拒绝理由/router_best）；与上游 `ROUTER_SHADOW` 桥并存（默认 off）；整段 try/except，不影响下单与排序 | 相邻 runner 回归通过；编译通过 |
 
 **边界（P2 保持）**：影子仲裁不返回订单、不改变 `_pick_global_basket` 排序（排序乘子仅来自 P1 强弱层）；反事实结算为离线纯函数；gross/相关性闸门当前只作用于 Router 仲裁记录，纳入执行链属 P3。
 
-**测试合计（本轮新增/相关）**：P1 13 + P2 14 + P2 模块 12 + 回归 45，全部通过；`py_compile` 通过。
+**合并说明（rebase `f006ba0`，2026-11-29）**：上游 `b915e33`（Router Step 3a）已把 v1.1.4 原型演进为 `global_portfolio_router_v1_1_5.py` 主干并提供只读桥；本地 P2 缺口实现不复制主干，改为 `router_v115_overlay.py` 覆盖层（import 主干 dataclass/常量，旧 `global_portfolio_router_v1_1_4.py` 仅本地未跟踪回退，clean checkout 不依赖）。runner P2 钩子调用 overlay `shadow_arbitration`，与上游桥互不影响。
+
+**测试合计（本轮新增/相关）**：P1 13 + P2 缺口 14 + P2 模块 12 + 上游桥 15 + 相邻回归，全部通过；`py_compile` 通过。
 
 ### 7.2 P3 实施记录（2026-11-29 · Doc A 风险金额化 + net/gross 暴露层 + Doc B 出场仲裁骨架）
 

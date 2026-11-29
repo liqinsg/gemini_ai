@@ -103,3 +103,15 @@
 | — | 暴露闸/Doc B 是否进入执行链 | 影子记录中 | 先样本证据，逐项 env 受控开启 |
 
 **回滚能力：** 各层均有独立 env 开关且默认保守；任一新层关闭后行为回到 P0 基线（P1 乘子回退 1.0、P2/P3 影子块静默跳过、下单参数不变）。
+
+---
+
+## 附：与上游 Step 3a 合并说明（rebase `f006ba0`）
+
+上游 `b915e33`（Router Step 3a：只读影子桥 + ATR 透传）已把 v1.1.4 原型演进为 `global_portfolio_router_v1_1_5.py` 主干，并提供 `router_shadow_bridge.py`（`ROUTER_SHADOW` 默认 off）。合并后架构：
+
+- **主干** `global_portfolio_router_v1_1_5.py`：暴露帽、覆盖闸、H1 相关性守卫、成本分、ShadowEngine/MetaController + 只读桥；
+- **覆盖层** `router_v115_overlay.py`：P2 缺口补齐（`coverage_gate`、`correlation_strict`、`cost_score_h1`、`size_units_fx`、`RouterV115`、`shadow_arbitration`），import 主干 dataclass；
+- **适配/反事实** `utils/router_adapter.py`、`utils/router_counterfactual.py` 不变；
+- runner 两个影子块并存：上游桥（默认 off）+ overlay 仲裁/反事实记录（try/except 非致命）；
+- 旧 `global_portfolio_router_v1_1_4.py` 仅本地未跟踪回退文件，clean checkout 不依赖；最终验证 135 passed（缺口 14 + 适配/反事实 12 + 桥 15 + 强弱 13 + P3 30 + 相邻回归 51）。
