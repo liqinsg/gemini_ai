@@ -94,6 +94,19 @@ except Exception as _shadow_import_err:  # noqa: BLE001
     _shadow_entry = None
     print(f"[SHADOW] import failed (non-fatal): {_shadow_import_err}")
 
+# ---- P1: 28 对横截面强弱观察层（默认开；只提供强弱分与排序乘子，不直接下单）----
+try:
+    from utils import strength_matrix_28 as _s28
+
+    _S28_AVAILABLE = True
+except Exception as _s28_import_err:  # noqa: BLE001
+    _s28 = None
+    _S28_AVAILABLE = False
+    print(f"[STRENGTH28] import failed (non-fatal): {_s28_import_err}")
+
+# 本周期 28 对报告；None = 未启用/不可用，排序乘子回退 1.0（原行为）
+_GLOBAL_REPORT_28 = None
+
 
 def _safe_emit(event_type: str, **kwargs) -> None:
     try:
@@ -4299,6 +4312,13 @@ def _pick_global_basket(
             base *= mc_sev_w
         elif mc == "MODERATE":
             base *= mc_mod_w
+        # P1: 28 对横截面对齐分轻量加权（乘子截断在 0.5–1.5；报告缺失/覆盖不全 → 1.0）
+        if _S28_AVAILABLE and _GLOBAL_REPORT_28 is not None:
+            base *= _s28.basket_multiplier(
+                _GLOBAL_REPORT_28,
+                e["signal"].get("pair", ""),
+                e["signal"].get("action", ""),
+            )
         return base
 
     all_entries.sort(
@@ -4890,6 +4910,43 @@ def _execute_single_signal(
         _order_units = max(_lot_floor, min(int(_order_units), int(_EFFECTIVE_LOTS)))
     except Exception:
         _order_units = int(_EFFECTIVE_LOTS)
+
+    # ---- P3 Doc A: 风险金额化影子对照（默认只记录；RISK_BUDGET_APPLY_UNITS=1 才允许覆盖手数） ----
+    try:
+        from utils import risk_budget as _rb
+        if _rb.shadow_enabled():
+            _entry_p = sig.get("entry")
+            _sl_p = sig.get("stop_loss")
+            _sl_dist = (
+                abs(float(_entry_p) - float(_sl_p))
+                if _entry_p and _sl_p else None
+            )
+            _nav, _nav_reason = _rb.fetch_nav()
+            _plan = _rb.plan_units(
+                equity=_nav,
+                sl_distance=_sl_dist,
+                existing_risk_amount=0.0,  # 组合累计风险额由 P3.2 暴露层接入
+            )
+            _rb.append_shadow(
+                _plan.to_row(
+                    pair=pair,
+                    action=action,
+                    planned_units=_order_units,
+                    nav_reason=_nav_reason,
+                    applied=False,
+                )
+            )
+            if (
+                _rb.apply_units_enabled()
+                and _plan.status in ("PASS", "DEGRADED")
+                and _plan.units >= 1
+            ):
+                _order_units = max(1, min(int(_plan.units), int(_EFFECTIVE_LOTS)))
+    except Exception as _rb_exc:
+        print(
+            f"  [RISK_BUDGET] shadow skipped (non-fatal): "
+            f"{type(_rb_exc).__name__}: {_rb_exc}"
+        )
 
     # ---- Stage C 影子日志：记录完整入场决策链（log-only，下单前）----------
     # 记录最终 units、SL 距离、强度、MC 冲突、override、exit_mode、动态仓位等；
@@ -6422,6 +6479,21 @@ def run_cycle(dry_run: bool = None):
 
     _jpy_index = print_live_jpy_index(_global_scores)
 
+    # ===== P1: 28 对横截面强弱矩阵（默认开；失败仅告警，不影响主链路/下单） =====
+    global _GLOBAL_REPORT_28
+    _GLOBAL_REPORT_28 = None
+    if _S28_AVAILABLE and _s28.enabled():
+        try:
+            _GLOBAL_REPORT_28 = _s28.safe_compute()
+            if _GLOBAL_REPORT_28 is not None:
+                print(_GLOBAL_REPORT_28.ranking_lines())
+        except Exception as _s28_exc:
+            print(
+                f"  [STRENGTH28] cycle skipped (non-fatal): "
+                f"{type(_s28_exc).__name__}: {_s28_exc}"
+            )
+            _GLOBAL_REPORT_28 = None
+
     if _skipped_group_names:
         print(
             f"\n  [SKIP GROUPS {', '.join(_skipped_group_names)}] disabled via CLI/run.env "
@@ -6756,6 +6828,17 @@ def run_cycle(dry_run: bool = None):
             )
             traceback.print_exc()
 
+    # P1: 把 28 对横截面对齐分挂到信号上（仅供排序加权；异常按 0.0 → 乘子 1.0）
+    if _GLOBAL_REPORT_28 is not None:
+        for _gr in all_results:
+            for _sig in (_gr.get("signals") or []):
+                try:
+                    _sig["s28_alignment"] = _GLOBAL_REPORT_28.alignment(
+                        _sig.get("pair", ""), _sig.get("action", "")
+                    )
+                except Exception:
+                    _sig["s28_alignment"] = 0.0
+
     _executed_count = 0
     _rejected_count = 0
     _skipped_filtered_count = 0
@@ -6786,6 +6869,28 @@ def run_cycle(dry_run: bool = None):
         )
         return
 
+    # ---- P3 T3.2 暴露层影子摘要（net/gross 风险单位；log-only，不改排序/下单） ----
+    _eb = None
+    _exp_views: list = []
+    _exp_net: dict = {}
+    _exp_gross: dict = {}
+    _exp_total = 0.0
+    try:
+        from utils import exposure_budget as _eb
+        for _inst, _s in (_held or set()):
+            _exp_views.append(_eb.PositionView(
+                pair=str(_inst).replace("_", "/"),
+                side="LONG" if _s > 0 else "SHORT",
+                risk_units=1.0,  # 影子口径与现有 net 账本一致（每笔 1 风险单位）
+            ))
+        _exp_net = _eb.net_map(_exp_views)
+        _exp_gross = _eb.gross_map(_exp_views)
+        _exp_total = _eb.portfolio_risk_units(_exp_net)
+        _ccy_summary = {k: round(v, 2) for k, v in sorted(_exp_net.items())}
+        print(f"  [EXPOSURE] net_units={_exp_total:.2f} per_ccy={_ccy_summary}")
+    except Exception as _ex_exc:
+        print(f"  [EXPOSURE] summary skipped (non-fatal): {type(_ex_exc).__name__}: {_ex_exc}")
+
     _basket = _pick_global_basket(
         all_results,
         max_entries=_args.max_entries,
@@ -6811,6 +6916,74 @@ def run_cycle(dry_run: bool = None):
             )
         except Exception as _router_shadow_exc:
             print(f"[ROUTER-SHADOW] skipped ({_router_shadow_exc})")
+    # ---- P3 T3.2 暴露闸影子对照：篮子候选过 net/gross 帽检查（只写 verdict，不阻断、不改排序） ----
+    try:
+        if _eb is not None and (_exp_views or _basket) and _eb.shadow_enabled():
+            _verdicts = []
+            for _entry in _basket:
+                _sig = _entry["signal"]
+                _pair = str(_sig.get("pair", "")).replace("_", "/")
+                _side = "LONG" if _sig.get("action") == "BUY" else "SHORT"
+                _ok, _reasons, _after_net = _eb.check_caps(
+                    _exp_views, _pair, _side, cand_units=1.0
+                )
+                _verdicts.append({
+                    "pair": _pair,
+                    "side": _side,
+                    "ok": bool(_ok),
+                    "reasons": list(_reasons),
+                })
+            _eb.append_shadow({
+                "open_positions": len(_exp_views),
+                "net": {k: round(v, 4) for k, v in _exp_net.items()},
+                "gross": {
+                    sd: {k: round(v, 4) for k, v in m.items()}
+                    for sd, m in _exp_gross.items()
+                },
+                "net_total_units": round(_exp_total, 4),
+                "basket_verdicts": _verdicts,
+                "applied": False,
+            })
+    except Exception as _ex_sh_exc:
+        print(f"  [EXPOSURE] shadow record skipped (non-fatal): "
+              f"{type(_ex_sh_exc).__name__}: {_ex_sh_exc}")
+
+    # ===== P2: Router v1.1.5 影子仲裁 + 反事实记录（只写日志；不发单、不改排序/仓位） =====
+    try:
+        from utils import router_adapter as _ra
+        from utils import router_counterfactual as _rcf
+        import router_v115_overlay as _r5
+
+        _all_sigs = [s for _gr in all_results for s in (_gr.get("signals") or [])]
+        _cands = _ra.signals_to_candidates(_all_sigs)
+        if _cands:
+            _chosen_pairs = [e["signal"].get("pair", "") for e in _basket]
+            _best, _rec = _r5.shadow_arbitration(_cands, chosen_pairs=_chosen_pairs)
+            _rcf.record_candidate(_rec, prefix="router_shadow")
+            _chosen_slash = {p.replace("_", "/") for p in _chosen_pairs}
+            for _cand in _cands:
+                if _cand.pair in _chosen_slash:
+                    continue
+                _src = next(
+                    (s for s in _all_sigs
+                     if str(s.get("pair", "")).replace("_", "/") == _cand.pair),
+                    {},
+                )
+                _rcf.record_candidate({
+                    "pair": _cand.pair,
+                    "side": _cand.side,
+                    "entry": _src.get("entry"),
+                    "sl": _src.get("stop_loss"),
+                    "tp": _src.get("take_profit"),
+                    "phase": "REJECTED_BASKET",
+                    "router_best": _best.get("pair"),
+                    "router_rejected": _rec.get("rejected", []),
+                }, prefix="router_cf")
+    except Exception as _r5_exc:
+        print(
+            f"  [ROUTER28] shadow arbitration skipped (non-fatal): "
+            f"{type(_r5_exc).__name__}: {_r5_exc}"
+        )
 
     # Cycle tallies MUST exist before the basket branch: the completion event
     # below is emitted on HOLD cycles too (no-signal / all-groups-skipped).
