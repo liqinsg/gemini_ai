@@ -184,6 +184,14 @@
 
 **每完成一个 Task**：跑一次 5 文件 pytest + dry-run，人工比对日志。
 
+### 门禁回填（收工结论，2026-11-30）
+
+- ✅ **T4**：`pytest tests/test_mc_min_position.py tests/test_stage2b_topup_cap_guard.py -q` → **53 passed**，v3.1 闭环；开仓日志路径（`No position → opening` / `first_entry_units recorded`）**单测已验证**，实盘需净空仓窗口自然触发，**非阻塞项**。
+- ✅ **T5**：dry-run 日志出现 `MIN_RR : 1.2 (gate OFF — recorded only)`，未出现 `Skip: R:R … below 1.2` → **通过**。
+- ⏱️ **开仓日志行**：待净空仓窗口出现即见，不影响上线，后续实盘观察补证。
+
+**一句话收尾**：T0–T5 全部落地、门禁全绿、无阻塞、可上线；仅一条开仓日志需空仓窗口触发，不影响任何逻辑。本版冻结。
+
 ---
 
 ## 10. 复核结论
