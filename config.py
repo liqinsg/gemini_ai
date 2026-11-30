@@ -154,9 +154,12 @@ ENABLE_ATR_SLTP = True
 # --- ATR LOW-VOLATILITY FILTER (entry gate) ---
 # 在行情清淡 (ATR 过低) 时拒绝开仓，避免被假突破轻易止损。
 # 关闭 → 跳过检查；开启 → ATR 低于任一阈值即 SKIP。
+# DEPRECATED FOR v3: v3 主源是 config_bot.ENABLE_ATR_MINIMUM_FILTER / ATR_MIN_PIPS /
+# ATR_MIN_RELATIVE_PCT；下面的键仅作旧 runner 回退。2026-11-30 Task 4：override
+# 旁路默认关闭（config_bot ATR_MIN_FILTER_BYPASS_OVERRIDE=False）。
 ENABLE_ATR_MIN_FILTER = True
-ATR_MIN_ABSOLUTE = 0.060  # JPY pair 绝对 ATR 下限 (~0.6 pips)
-ATR_MIN_RELATIVE_PCT = 0.045  # ATR 占 entry 价格百分比下限 (%)
+ATR_MIN_ABSOLUTE = 0.060  # legacy fallback; v3 uses config_bot ATR_MIN_PIPS=6.0
+ATR_MIN_RELATIVE_PCT = 0.045  # 与 config_bot ATR_MIN_RELATIVE_PCT 保持一致
 # --- News filter ---
 ENABLE_NEWS_FILTER = False
 NEWS_LOG_PATH = "news_events.log"

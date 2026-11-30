@@ -75,17 +75,8 @@ def apply_jitter(min_sec: float = 1.0, max_sec: float = 8.0) -> None:
     time.sleep(delay)
 
 
-def forex_market_closed():
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-
-    now = datetime.now(ZoneInfo("Europe/London"))
-    wd = now.weekday()
-    return (
-        wd == 5  # Saturday
-        or (wd == 6 and now.hour < 21)  # Sunday before open
-        or (wd == 4 and now.hour >= 21)  # Friday after close
-    )
+# 2026-11-30 Task 6: legacy calendar-based ``forex_market_closed()`` removed;
+# OANDA ``tradeable`` (config_oanda.is_market_open) is the sole halt gate.
 
 
 def format_oanda_time(ts):

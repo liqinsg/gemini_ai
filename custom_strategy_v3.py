@@ -145,6 +145,8 @@ class BaseCurrencyTrendStrategy(Strategy):
         enable_atr_min_filter: bool | None = None,
         atr_min_pips: float | None = None,
         atr_min_relative_pct: float | None = None,
+        atr_min_filter_bypass_override: bool | None = None,
+        atr_rel_vol_shadow: bool | None = None,
         # Group-level resonance overrides (for single-pair groups like CHF)
         min_strength_passing_pairs: int | None = None,
         min_dominant_pairs: int | None = None,
@@ -279,11 +281,39 @@ class BaseCurrencyTrendStrategy(Strategy):
         self.MIN_STRENGTH_SCORE = getattr(_config, "MIN_STRENGTH_SCORE", 0.15)
         self.STRENGTH_CUTOFF_RATIO = getattr(_config, "STRENGTH_CUTOFF_RATIO", 0.4)
 
-        # --- ATR min filter (injectable) ---
+        # --- ATR min filter (injectable; config_bot 为 v3 主源，config.py 为兼容回退) ---
         self.ENABLE_ATR_MIN_FILTER = (
             enable_atr_min_filter
             if enable_atr_min_filter is not None
-            else getattr(_config, "ENABLE_ATR_MIN_FILTER", True)
+            else getattr(
+                _config_bot,
+                "ENABLE_ATR_MINIMUM_FILTER",
+                getattr(_config, "ENABLE_ATR_MIN_FILTER", True),
+            )
+        )
+        # 2026-11-30 Task 4.1：默认关闭 override 旁路——低波动门槛对 override 信号同样生效；
+        # 仅当显式置 True 才恢复旧行为（override 绕过门槛）。
+        self.ATR_MIN_FILTER_BYPASS_OVERRIDE = (
+            atr_min_filter_bypass_override
+            if atr_min_filter_bypass_override is not None
+            else getattr(
+                _config_bot,
+                "ATR_MIN_FILTER_BYPASS_OVERRIDE",
+                getattr(_config, "ATR_MIN_FILTER_BYPASS_OVERRIDE", False),
+            )
+        )
+        # 软历史闸门（影子，log-only）：z_score 低于阈值仅记录，不阻断；观察期后再定强制。
+        self.ATR_REL_VOL_SHADOW = (
+            atr_rel_vol_shadow
+            if atr_rel_vol_shadow is not None
+            else getattr(
+                _config_bot,
+                "ATR_REL_VOL_SHADOW",
+                getattr(_config, "ATR_REL_VOL_SHADOW", True),
+            )
+        )
+        self.ATR_REL_Z_FLOOR = getattr(
+            _config_bot, "ATR_REL_Z_FLOOR", getattr(_config, "ATR_REL_Z_FLOOR", -1.0)
         )
         self.ATR_MIN_ABSOLUTE_PIPS = (
             atr_min_pips
@@ -296,13 +326,53 @@ class BaseCurrencyTrendStrategy(Strategy):
         self.ATR_MIN_RELATIVE_PCT = (
             atr_min_relative_pct
             if atr_min_relative_pct is not None
-            else getattr(_config, "ATR_MIN_RELATIVE_PCT", 0.045)
+            else getattr(
+                _config_bot,
+                "ATR_MIN_RELATIVE_PCT",
+                getattr(_config, "ATR_MIN_RELATIVE_PCT", 0.045),
+            )
         )
 
         if not self.trade_pairs:
             print(
                 f"[STRATEGY] WARNING: BaseCurrencyTrendStrategy(quote={self.quote_ccy}) has no trade pairs."
             )
+
+    def _atr_low_vol_gate(
+        self, atr, z_score, entry_ref, pair, is_override, skip_reasons
+    ) -> bool:
+        """低波动入场门槛（2026-11-30 Task 4）。返回 True = 拒绝（调用方 continue）。
+
+        硬地板（强制）：绝对 ATR pips 下限 + 占入场价百分比下限，任一不达标即拒。
+        软历史闸门（影子，不阻断）：当前 ATR 相对自身历史偏弱（z_score ≤ 阈值）
+        时仅记录，供观察期统计；不直接挡单。
+        """
+        if atr is None or atr <= 0:
+            print("    → Skip: ATR unavailable (min-filter)")
+            skip_reasons["atr_unavailable"] = (
+                skip_reasons.get("atr_unavailable", 0) + 1
+            )
+            return True
+        if is_override and self.ATR_MIN_FILTER_BYPASS_OVERRIDE:
+            return False
+        rel_pct = (atr / entry_ref * 100.0) if entry_ref else 0.0
+        if atr < self.ATR_MIN_ABSOLUTE or rel_pct < self.ATR_MIN_RELATIVE_PCT:
+            print(
+                f"    → Skip low-vol: ATR={atr:.4f} < {self.ATR_MIN_ABSOLUTE:.4f} | "
+                f"REL={rel_pct:.3f}% < {self.ATR_MIN_RELATIVE_PCT:.3f}%"
+            )
+            skip_reasons["low_vol_atr"] = skip_reasons.get("low_vol_atr", 0) + 1
+            return True
+        if self.ATR_REL_VOL_SHADOW and (z_score or 0.0) <= self.ATR_REL_Z_FLOOR:
+            print(
+                f"    [ATR-REL-SHADOW] {pair} quiet vs own history z={z_score:.2f} "
+                "(log-only; not blocked this cycle)"
+            )
+            skip_reasons["low_vol_relative_shadow"] = (
+                skip_reasons.get("low_vol_relative_shadow", 0) + 1
+            )
+        return False
+
 
     # -------------------------------------------------------
     # Group strength rank — base_ccy vs quote_ccy
@@ -755,27 +825,26 @@ class BaseCurrencyTrendStrategy(Strategy):
                 _skip_reasons["missing_sr"] += 1
                 continue
 
-            if ENABLE_ATR_SLTP:
+            # ATR 按需获取：SL/TP 模式或最低波动门槛任一开启即取数，
+            # 使门槛不依赖 ENABLE_ATR_SLTP 开关（2026-11-30 Task 4.3）。
+            atr, z_score = None, None
+            if ENABLE_ATR_SLTP or self.ENABLE_ATR_MIN_FILTER:
                 atr, z_score = get_atr_with_volatility_context(
                     pair, self.ATR_PERIOD, self.ATR_HISTORY_LOOKBACK
                 )
+
+            if self.ENABLE_ATR_MIN_FILTER:
+                _entry_ref = prices["ask"] if direction == "BUY" else prices["bid"]
+                if self._atr_low_vol_gate(
+                    atr, z_score, _entry_ref, pair, bool(is_override), _skip_reasons
+                ):
+                    continue
+
+            if ENABLE_ATR_SLTP:
                 if atr is None or atr <= 0:
                     print("    → Skip: ATR unavailable")
                     _skip_reasons["atr_unavailable"] += 1
                     continue
-
-                if self.ENABLE_ATR_MIN_FILTER and not is_override:
-                    _entry_ref = prices["ask"] if direction == "BUY" else prices["bid"]
-                    _atr_rel_pct = (atr / _entry_ref) * 100
-                    if (
-                        atr < self.ATR_MIN_ABSOLUTE
-                        or _atr_rel_pct < self.ATR_MIN_RELATIVE_PCT
-                    ):
-                        print(
-                            f"    → Skip low-vol: ATR={atr:.4f} < {self.ATR_MIN_ABSOLUTE:.4f} | "
-                            f"REL={_atr_rel_pct:.3f}% < {self.ATR_MIN_RELATIVE_PCT:.3f}%"
-                        )
-                        continue
 
                 sl_multiplier = (
                     self.ATR_SL_MULTIPLIER_HIGH_VOL

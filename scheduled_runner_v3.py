@@ -1788,8 +1788,9 @@ if JPY_ONLY_USE_WEIGHTED_GATE:
 #   SELL 且 extension<0（价格在均线下方，已下跌）→ 追跌 → 减仓
 #   BUY  且 extension>0（价格在均线上方，已上涨）→ 追涨 → 减仓
 #   反向（回调入场）→ 不减（scale=1.0）
-# 阶梯（仅追势时）：|ext|<TIER1 → 1.0；TIER1≤|ext|<TIER2 → 0.5（半仓）；
-#                  |ext|≥TIER2 → 0.25（再半仓，下限 MIN_SCALE）。
+# 阶梯（仅追势；2026-11-30 Task 5 放松：强趋势不砍到 1 手）：
+#   |ext|<TIER1 → 1.0；TIER1≤|ext|<TIER2 → TIER1_SCALE(0.75)；
+#   |ext|≥TIER2 → MIN_SCALE(0.50)。名义 4 手时最深档 = 2 手（旧 0.25 = 1 手）。
 # 计算失败（拿不到K线等）→ scale=1.0（fail-open，不阻断信号）。
 _DLOT_ENABLED_SRC = "defaults (True)"
 DYNAMIC_LOT_ENABLED: bool = True
@@ -1798,8 +1799,8 @@ if _raw_dlot_en is not None:
     DYNAMIC_LOT_ENABLED = bool(_raw_dlot_en)
     _DLOT_ENABLED_SRC = f"run.env/config DYNAMIC_LOT_ENABLED={DYNAMIC_LOT_ENABLED}"
 
-_DLOT_TIER1_SRC = "defaults (1.0)"
-DYNAMIC_LOT_TIER1_ATR: float = 1.0
+_DLOT_TIER1_SRC = "defaults (1.5)"
+DYNAMIC_LOT_TIER1_ATR: float = 1.5
 _raw_dlot_t1 = _env_or_config("DYNAMIC_LOT_TIER1_ATR", None, value_type=float)
 if _raw_dlot_t1 is not None:
     try:
@@ -1810,8 +1811,8 @@ if _raw_dlot_t1 is not None:
         DYNAMIC_LOT_TIER1_ATR = _t1
         _DLOT_TIER1_SRC = f"run.env/config DYNAMIC_LOT_TIER1_ATR={DYNAMIC_LOT_TIER1_ATR}"
 
-_DLOT_TIER2_SRC = "defaults (2.0)"
-DYNAMIC_LOT_TIER2_ATR: float = 2.0
+_DLOT_TIER2_SRC = "defaults (2.5)"
+DYNAMIC_LOT_TIER2_ATR: float = 2.5
 _raw_dlot_t2 = _env_or_config("DYNAMIC_LOT_TIER2_ATR", None, value_type=float)
 if _raw_dlot_t2 is not None:
     try:
@@ -1822,8 +1823,22 @@ if _raw_dlot_t2 is not None:
         DYNAMIC_LOT_TIER2_ATR = _t2
         _DLOT_TIER2_SRC = f"run.env/config DYNAMIC_LOT_TIER2_ATR={DYNAMIC_LOT_TIER2_ATR}"
 
-_DLOT_MIN_SRC = "defaults (0.25)"
-DYNAMIC_LOT_MIN_SCALE: float = 0.25
+_DLOT_T1SCALE_SRC = "defaults (0.75)"
+DYNAMIC_LOT_TIER1_SCALE: float = 0.75
+_raw_dlot_t1s = _env_or_config("DYNAMIC_LOT_TIER1_SCALE", None, value_type=float)
+if _raw_dlot_t1s is not None:
+    try:
+        _t1s = float(_raw_dlot_t1s)
+    except (TypeError, ValueError):
+        _t1s = None
+    if _t1s is not None and math.isfinite(_t1s) and 0 < _t1s <= 1:
+        DYNAMIC_LOT_TIER1_SCALE = _t1s
+        _DLOT_T1SCALE_SRC = (
+            f"run.env/config DYNAMIC_LOT_TIER1_SCALE={DYNAMIC_LOT_TIER1_SCALE}"
+        )
+
+_DLOT_MIN_SRC = "defaults (0.50)"
+DYNAMIC_LOT_MIN_SCALE: float = 0.50
 _raw_dlot_min = _env_or_config("DYNAMIC_LOT_MIN_SCALE", None, value_type=float)
 if _raw_dlot_min is not None:
     try:
@@ -1836,7 +1851,8 @@ if _raw_dlot_min is not None:
 
 print(
     f"[CONFIG] DYNAMIC_LOT (追势减仓) = {'ON' if DYNAMIC_LOT_ENABLED else 'OFF'}  "
-    f"tier1={DYNAMIC_LOT_TIER1_ATR}ATR→0.5  tier2={DYNAMIC_LOT_TIER2_ATR}ATR→{DYNAMIC_LOT_MIN_SCALE}  "
+    f"tier1={DYNAMIC_LOT_TIER1_ATR}ATR→{DYNAMIC_LOT_TIER1_SCALE}  "
+    f"tier2={DYNAMIC_LOT_TIER2_ATR}ATR→{DYNAMIC_LOT_MIN_SCALE}  "
     f"(en={_DLOT_ENABLED_SRC})"
 )
 
@@ -2661,10 +2677,21 @@ def _get_mc_item(pair: str) -> dict | None:
         return _MC_CACHE[pair]
     try:
         from get_mc_data import get_mc_data
-    except ImportError:
+    except ImportError as exc:
+        # P0 (2026-11-30): previously silent; now surface why regime data is absent.
+        print(f"  [MC] {pair} unavailable: get_mc_data import failed: {exc}")
         return None
     try:
-        mc = get_mc_data(timeframe="D", date_val="latest", pair=pair)
+        # Absolute cache dir: cron may start from HOME, where the relative
+        # "mc_results" dir does not exist. debug=True keeps fetch diagnostics
+        # on stderr without changing the fail-closed return contract.
+        mc = get_mc_data(
+            timeframe="D",
+            date_val="latest",
+            pair=pair,
+            local_dir=str(PROJECT_ROOT / "mc_results"),
+            debug=True,
+        )
         if mc and isinstance(mc, list) and mc:
             item = mc[0]
         elif isinstance(mc, dict) and mc.get("pairs"):
@@ -2673,8 +2700,16 @@ def _get_mc_item(pair: str) -> dict | None:
             item = None
         if item is not None:
             _MC_CACHE[pair] = item
+        else:
+            print(f"  [MC] {pair} unavailable: empty MC payload (NO_MC_DATA)")
         return item
-    except Exception:
+    except Exception as exc:
+        # P0 (2026-11-30): RuntimeError from get_mc_data (network failed AND no
+        # local file) was swallowed silently; log reason, still return None.
+        print(
+            f"  [MC] {pair} unavailable: {type(exc).__name__}: "
+            f"{str(exc)[:160]}"
+        )
         return None
 
 
@@ -2977,6 +3012,28 @@ def _regime_tier_units(mc_regime: str, min_lot: int, max_lots: int) -> int:
         return max(1, min(_min * 2, _max))
     # STRONG_MOMENTUM / 未知 → 最大仓位档
     return _max
+
+
+def _netcap_should_boost(global_mc: str, max_gap: float) -> bool:
+    """CROSS_MAX_NET_PER_CCY 提额资格（2026-11-30 Task 2）。
+
+    只有拿到真实 regime 的快照才允许提额：
+      - NEUTRAL：横截面 gap ≥ 1.8 才提；
+      - STRONG_MOMENTUM：直接提；
+      - CONSOLIDATION / NO_MC_DATA / 其它：不提。
+
+    NO_MC_DATA（远程与本地都缺失、loader 抛错后的占位状态）禁止被当作
+    "非 CONSOLIDATION" 而触发 2→3 提额——数据缺席不能等于风险偏好。
+    """
+    reg = _clean_mc_regime(global_mc)
+    if reg == "STRONG_MOMENTUM":
+        return True
+    if reg != "NEUTRAL":
+        return False
+    try:
+        return float(max_gap) >= 1.8
+    except (TypeError, ValueError):
+        return False
 
 
 def _next_ladder_units(cur_units: int, min_lot: int, cap_units: int) -> int | None:
@@ -3395,6 +3452,23 @@ def _compute_jpy_dynamic_weights_v2(
     }
 
 
+def _dlot_scale_for_extension(abs_ext: float) -> tuple:
+    """追势延伸度 → (scale, reason) 纯映射（2026-11-30 Task 5，便于单测）。
+
+    档位：< TIER1 → 1.0；[TIER1, TIER2) → TIER1_SCALE(0.75)；
+          ≥ TIER2 → MIN_SCALE(0.50)。回调（非追势）不经过本函数。
+    """
+    t1 = float(DYNAMIC_LOT_TIER1_ATR)
+    t2 = float(DYNAMIC_LOT_TIER2_ATR)
+    s1 = float(DYNAMIC_LOT_TIER1_SCALE)
+    smin = float(DYNAMIC_LOT_MIN_SCALE)
+    if abs_ext < t1:
+        return 1.0, "chase_below_tier1"
+    if abs_ext < t2:
+        return s1, "chase_tier1_075"
+    return smin, "chase_tier2_floor"
+
+
 def _compute_extension_lot_scale(pair: str, action: str) -> dict:
     """趋势延伸度驱动的追势减仓（H4 框架，ATR 归一化）。
 
@@ -3403,7 +3477,8 @@ def _compute_extension_lot_scale(pair: str, action: str) -> dict:
       SELL 且 extension<0（价格已在均线下方，追跌）→ 减仓
       BUY  且 extension>0（价格已在均线上方，追涨）→ 减仓
       反向（回调入场）→ scale=1.0 不减
-    阶梯（仅追势）：|ext|<TIER1→1.0；TIER1≤|ext|<TIER2→0.5；|ext|≥TIER2→MIN_SCALE。
+    阶梯（仅追势；2026-11-30 Task 5）：|ext|<TIER1→1.0；
+    TIER1≤|ext|<TIER2→TIER1_SCALE(0.75)；|ext|≥TIER2→MIN_SCALE(0.50)。
     任何异常 → scale=1.0（fail-open，不阻断入场）。
     """
     if not DYNAMIC_LOT_ENABLED:
@@ -3446,15 +3521,7 @@ def _compute_extension_lot_scale(pair: str, action: str) -> dict:
                     "reason": "counter_trend_no_scale"}
 
         abs_ext = abs(extension)
-        t1 = float(DYNAMIC_LOT_TIER1_ATR)
-        t2 = float(DYNAMIC_LOT_TIER2_ATR)
-        smin = float(DYNAMIC_LOT_MIN_SCALE)
-        if abs_ext < t1:
-            scale, reason = 1.0, "chase_below_tier1"
-        elif abs_ext < t2:
-            scale, reason = 0.5, "chase_tier1_half"
-        else:
-            scale, reason = smin, "chase_tier2_quarter"
+        scale, reason = _dlot_scale_for_extension(abs_ext)
         return {"scale": scale, "extension": extension, "atr": atr14,
                 "reason": reason}
     except Exception as exc:  # noqa: BLE001 — fail-open
@@ -4126,6 +4193,10 @@ def _run_single_group(group_name: str, group_cfg: dict, global_scores: dict) -> 
         enable_atr_min_filter=_PROFILE_CFG.get("ENABLE_ATR_MINIMUM_FILTER", True),
         atr_min_pips=_PROFILE_CFG.get("ATR_MIN_PIPS", 6.0),
         atr_min_relative_pct=_PROFILE_CFG.get("ATR_MIN_RELATIVE_PCT", 0.045),
+        atr_min_filter_bypass_override=_PROFILE_CFG.get(
+            "ATR_MIN_FILTER_BYPASS_OVERRIDE", False
+        ),
+        atr_rel_vol_shadow=_PROFILE_CFG.get("ATR_REL_VOL_SHADOW", True),
         min_strength_passing_pairs=group_cfg.get("MIN_STRENGTH_PASSING_PAIRS"),
         min_dominant_pairs=group_cfg.get("MIN_DOMINANT_PAIRS"),
         min_valid_pairs_to_trade=group_cfg.get("MIN_VALID_PAIRS_TO_TRADE"),
@@ -6585,10 +6656,12 @@ def run_cycle(dry_run: bool = None):
             "All boost branches collapse to the same base; differentiation lost. "
             "Recommended BASE=2 so STRONG_MOMENTUM/STRONG_GAP can show meaningful lift."
         )
-    _boost_net_cap = False
-    if _global_mc != "CONSOLIDATION":
-        if _global_max_gap >= 1.8 or _global_mc == "STRONG_MOMENTUM":
-            _boost_net_cap = True
+    _boost_net_cap = _netcap_should_boost(_global_mc, _global_max_gap)
+    if _global_mc == "NO_MC_DATA":
+        print(
+            "  [NETCAP] MC=NO_MC_DATA → keep base cap; "
+            "no cross-net-cap boost on missing data"
+        )
     # Force floor at 3 during boost, but never go below the user-configured base
     # (so a run.env base of 3 stays 3 regardless; a base of 2 expands only when safe)
     _cross_net_cap = (
@@ -6674,6 +6747,10 @@ def run_cycle(dry_run: bool = None):
         enable_atr_min_filter=_PROFILE_CFG.get("ENABLE_ATR_MINIMUM_FILTER", True),
         atr_min_pips=_PROFILE_CFG.get("ATR_MIN_PIPS", 6.0),
         atr_min_relative_pct=_PROFILE_CFG.get("ATR_MIN_RELATIVE_PCT", 0.045),
+        atr_min_filter_bypass_override=_PROFILE_CFG.get(
+            "ATR_MIN_FILTER_BYPASS_OVERRIDE", False
+        ),
+        atr_rel_vol_shadow=_PROFILE_CFG.get("ATR_REL_VOL_SHADOW", True),
     )
     print("\n" + "=" * 60)
     _diag_groups = [g["quote_ccy"] for g in _strategy_groups.values()]

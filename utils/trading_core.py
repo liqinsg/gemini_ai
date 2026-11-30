@@ -4,7 +4,6 @@ Core trading utilities: OANDA client, order execution, price formatting, Gemini 
 """
 
 from datetime import datetime
-from zoneinfo import ZoneInfo
 import json
 import time
 import importlib
@@ -504,15 +503,11 @@ def close_position(instrument: str, dry_run: bool = False) -> bool:
         return False
 
 
-def forex_market_closed():
-    now = datetime.now(ZoneInfo("Europe/London"))
-    wd = now.weekday()
+# 2026-11-30 Task 6: legacy calendar-based ``forex_market_closed()`` removed.
+# Authoritative halt gate = ``config_oanda.is_market_open()`` (OANDA tradeable);
+# runner v3 blocks every mutation path in ``utils/trading_core_v2.py`` when
+# market_closed=True. Do not reintroduce clock/session windows here.
 
-    return (
-        wd == 5 or                    # Saturday
-        (wd == 6 and now.hour < 21) or  # Sunday before open
-        (wd == 4 and now.hour >= 21)    # Friday after close
-    )
 
 def diagnose_pair_position(pair: str):
     """Read-only diagnostic: compare trades and positions for one pair."""

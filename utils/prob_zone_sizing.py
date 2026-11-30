@@ -62,8 +62,73 @@ _CFG_FALLBACK: Dict[str, Any] = {
 # ─────────────────────────────────────────────────────────────────────────────
 # 数据访问（经 interface.py；interface 不可用 → fail-closed）
 # ─────────────────────────────────────────────────────────────────────────────
+def _remote_prob_bundle(timeframe: str) -> Dict[str, Any]:
+    """2026-11-30 Task 3: network fallback when today's local snapshot is absent.
+
+    Reuses ``get_mc_data`` (soft urllib + stale-local fallback) and normalizes
+    both ``results`` and ``pairs`` shapes to a MC-keyed ``results`` map.
+    Never raises; failures collapse to ``{}`` (fail-closed downstream).
+    """
+    try:
+        from get_mc_data import get_mc_data
+    except Exception as exc:  # pragma: no cover - environment specific
+        logger.warning("Prob Zone: get_mc_data unavailable (%s)", exc)
+        return {}
+    try:
+        data = get_mc_data(
+            timeframe=timeframe,
+            date_val="latest",
+            local_dir=str(Path(__file__).resolve().parent.parent / "mc_results"),
+            debug=False,
+        )
+    except Exception as exc:
+        logger.warning("Prob Zone: remote fallback fetch failed (%s)", exc)
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    results = data.get("results")
+    if isinstance(results, dict) and results:
+        return results
+    pairs = data.get("pairs")
+    if not isinstance(pairs, list):
+        return {}
+    out: Dict[str, Any] = {}
+    for rec in pairs:
+        if not isinstance(rec, dict):
+            continue
+        key = to_mc_key(rec.get("pair") or rec.get("instrument") or "")
+        if key:
+            out[key] = rec
+    return out
+
+
+def _filter_fresh(results: Dict[str, Any], mc_iface: Any) -> Dict[str, Any]:
+    """Drop records whose explicit belief TTL has expired (2026-11-30 Task 3).
+
+    Hard TTL, closed-left: ``now_utc >= expires_utc`` → drop. Legacy records
+    without a ``belief`` block keep the lenient path (the advisory layer then
+    fails closed via F_LO); only records that CAN prove freshness and FAIL it
+    are removed.
+    """
+    fresh: Dict[str, Any] = {}
+    for key, rec in results.items():
+        if isinstance(rec, dict) and isinstance(rec.get("belief"), dict):
+            try:
+                if not mc_iface.is_pair_advisory_fresh(rec):
+                    continue
+            except Exception:  # pragma: no cover - defensive
+                continue
+        fresh[key] = rec
+    return fresh
+
+
 def load_prob_index(day: str, timeframe: str = "D") -> Dict[str, Any]:
-    """加载一次 MC 快照并返回 ``results`` 索引（永不抛异常，失败返回 ``{}``）。"""
+    """加载一次 MC 快照并返回 ``results`` 索引（永不抛异常，失败返回 ``{}``）。
+
+    顺序：本地当天快照（``interface.get_latest_fib_mc_data``）→ 远程
+    ``get_mc_data`` 回源（Task 3）；带 belief 的过期记录按硬 TTL 剔除；
+    任何异常一律 fail-closed 空 dict（缩仓层随后按 F_LO 处理，不放大）。
+    """
     if timeframe not in SUPPORTED_TIMEFRAMES:
         logger.warning(
             "Prob Zone: timeframe %r unsupported (only %s) — prob unavailable",
@@ -76,18 +141,20 @@ def load_prob_index(day: str, timeframe: str = "D") -> Dict[str, Any]:
     except Exception as exc:  # pragma: no cover - environment specific
         logger.warning("Prob Zone: interface.py unavailable (%s) — prob unavailable", exc)
         return {}
+    bundle = None
     try:
         bundle = mc_iface.get_latest_fib_mc_data(day, timeframe)
     except Exception as exc:
         logger.warning(
-            "Prob Zone: get_latest_fib_mc_data(%s, %s) failed (%s) — prob unavailable",
+            "Prob Zone: get_latest_fib_mc_data(%s, %s) failed (%s) — trying remote",
             day,
             timeframe,
             exc,
         )
-        return {}
     results = (bundle or {}).get("results") if isinstance(bundle, dict) else None
-    return results if isinstance(results, dict) else {}
+    if not isinstance(results, dict) or not results:
+        results = _remote_prob_bundle(timeframe)
+    return _filter_fresh(results, mc_iface)
 
 
 def _advisory(rec: Any) -> Optional[Dict[str, Any]]:
