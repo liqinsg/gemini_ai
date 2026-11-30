@@ -63,10 +63,14 @@ class TestDlotScaleMapping(unittest.TestCase):
         self.assertEqual(runner._dlot_scale_for_extension(2.5), (0.50, "chase_tier2_floor"))
         self.assertEqual(runner._dlot_scale_for_extension(4.2), (0.50, "chase_tier2_floor"))
 
-    def test_nominal_4_lot_deep_tier_is_2_units(self):
+    def test_deep_tier_units_at_nominal_4_and_8(self):
         runner.DYNAMIC_LOT_TIER2_ATR = 2.5
         runner.DYNAMIC_LOT_MIN_SCALE = 0.50
         scale, _ = runner._dlot_scale_for_extension(3.0)
+        self.assertEqual(scale, 0.50)
+        # cron 实盘名义 = --lots 8；旧档 0.25 → 2，新档 0.50 → 4。
+        self.assertEqual(int(8 * scale + 0.5), 4)
+        # 名义 4 对照：新档 → 2。
         self.assertEqual(int(4 * scale + 0.5), 2)
 
     def test_config_override_takes_effect(self):

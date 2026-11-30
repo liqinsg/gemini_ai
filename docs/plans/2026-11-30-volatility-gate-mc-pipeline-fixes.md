@@ -378,3 +378,15 @@ python scheduled_runner_v3.py --live -a 2 --lots 4 --dry-run   # 观察横幅与
 - T4 软历史闸门当前仅影子；积累两周 `low_vol_relative_shadow` 计数后再决定是否强制。
 - T5 直接 live 后首周核对 `logs/lots_sizing_shadow_*.jsonl` 的 `size_units` 分布；若最深档 2 手导致单周期风险偏高，回退只需 `run.env DYNAMIC_LOT_MIN_SCALE=0.25`。
 - T8 外部仓（v685）待另开会话；证据锚点见 §8。
+
+### 10.5 服务器验证记录（2026-11-30 实跑）
+
+- 新增 5 个测试文件：**27 passed**（`test_mc_cache_failure_logging / test_netcap_boost_gate / test_prob_zone_fallback / test_atr_min_filter / test_dynamic_lot_tiers`）。
+- 实盘周期日志确认：
+  - Task 2：`[NETCAP BASE] gap=2.101 MC=NO_MC_DATA → CROSS_MAX_NET_PER_CCY = 2 (no boost)`；诊断行 `CROSS_MAX_NET_PER_CCY: 2`（旧行为会被提到 3）。
+  - Task 1：`[DEBUG] local today cache hit: …/mc_results/mc_D_AUDJPY_20261130_0003.json`（绝对目录命中当日快照）。
+  - Task 5：横幅 `DYNAMIC_LOT = ON tier1=1.5ATR→0.75 tier2=2.5ATR→0.5`。
+  - Task 3：`[LOTS/PROB] MC prob index loaded: 28 pairs`。
+  - 既有 R:R<1.2 跳过（0.14 / 0.08）属暂缓项，符合预期；本轮 `No qualifying signals → HOLD`，无新订单。
+- 待办核对：手动运行未带 `--lots 4` 时名义手数取 `run.env LIVE_LOT_SIZE=8`；cron 行必须确认带 `--lots 4`，或将 `LIVE_LOT_SIZE` 改回 4（前序 11-22 计划曾置 4，现文件为 8）。
+- 全量旧套件按 Owner 要求本轮不强制；基线对照见 `docs/HANDOFF_2026-11-27.md` §5。
