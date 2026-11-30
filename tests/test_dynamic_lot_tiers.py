@@ -7,7 +7,9 @@ concurrency cap are unchanged; only chase-tier scales move:
   1.5 ≤ |ext| < 2.5 ATR      → 0.75
   |ext| ≥ 2.5 ATR            → 0.50 (floor)
 
-On a nominal 4-lot basis the deepest chase tier becomes 2 units (was 1).
+On the live cron nominal of 8 lots the deepest chase tier becomes 4 units
+(was 2 under 0.25); on nominal 4 it becomes 2. Counter-trend entries keep
+full scale; calc failures fail open to 1.0.
 
 Run:
     python -m pytest tests/test_dynamic_lot_tiers.py -q

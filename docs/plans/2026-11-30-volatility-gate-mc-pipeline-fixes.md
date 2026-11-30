@@ -33,7 +33,7 @@
 | 上午提议 | 修订结论 | 落点 |
 |---|---|---|
 | 新增 ATR 双门槛（6.0 pips 绝对 + 相对 0.70×均值），不达标直接跳过 | **门槛已存在**（6.0 pips / 0.045% 价格百分比）；改为：修 override 旁路、对齐配置键、脱离 SL/TP 开关、加跳过计数。相对口径（0.70×近期 ATR 均值）与现有价格百分比口径不同，先记录待 Owner 定口径，不直接改值 | Task 4 |
-| DYNAMIC_LOT 放松：tier1 1.5ATR→0.75、tier2 2.5ATR→0.50、MIN_SCALE 0.25→0.50，趋势来了不砍到 1 手 | 保留为正式改动，附分层测试；名义手数与 `--lots` 优先级不动 | Task 5 |
+| DYNAMIC_LOT 放松：tier1 1.5ATR→0.75、tier2 2.5ATR→0.50、MIN_SCALE 0.25→0.50，趋势追势不被压到名义的 1/4 | 保留为正式改动，附分层测试；名义手数与 `--lots` 优先级不动（cron 名义=8） | Task 5 |
 | R:R < 1.2 硬门槛（SL 动态、TP 静态不对称） | **暂缓**（Owner 裁定：潜在因素，暂不管）；列入 §6 观察项 | §6 |
 | `EXPECT_ACCOUNT_ID` 账户守卫 | **可选**（Owner：可有可无）；仅做文档化与开关说明，不强制开启 | Task 7 |
 | 时段/session 时钟过滤 | **不做**：F1/F2 证明闸口已由 OANDA tradeable 承担；删除反向死代码即可 | Task 6 |
@@ -211,7 +211,7 @@ DYNAMIC_LOT_MIN_SCALE=0.50
 
 **Step 4: Commit**：`feat(sizing): relax dynamic-lot chase tiers to 0.75/0.50`
 
-> **Owner 批准项（2026-11-30 复核）**：已授权直接 live、不跑 practice 影子周。注意名义基准是 **8 手**而非早前讨论的 4 手：最深档由旧 2 手升到 4 手、tier1 由 4 升到 6；并发上限 4 笔、每周期 1 笔、prob-zone F_LO=0.25（→2 手下限）不变。若希望最深档维持约 2 手，备选：① cron 改 `--lots 4`；② `DYNAMIC_LOT_MIN_SCALE=0.25` 仅放松 tier1。提交 C4 前需 Owner 确认按 8 手口径执行。
+> **Owner 批准项（2026-11-30 已确认）**：直接 live、不跑 practice 影子周；名义基准 **8 手**（cron `--lots 8`）批准执行：tier1=0.75→6 手、tier2=0.50→4 手（旧 4/2）；并发上限 4 笔、每周期 1 笔、prob-zone F_LO=0.25 下限不变。首周核对 `lots_sizing_shadow_*.jsonl`；若最深档风险偏高，回退 `DYNAMIC_LOT_MIN_SCALE=0.25`（tier1 可单独保留 0.75）。
 
 ---
 
@@ -236,13 +236,13 @@ DYNAMIC_LOT_MIN_SCALE=0.50
 
 ## Task 7 [P2] 环境一致性与账户守卫（文档化为主，不强制改码）
 
-**事实**：`.env:2` `OANDA_ENV="practice"`；实盘 cron 命令为 `scheduled_runner_v3.py --live -a 1 --lots 4`；`_resolve_effective_lots()`（`runner:6938-6949`）按 `OANDA_ENV` 选 LIVE/DEMO 手数键；`EXPECT_ACCOUNT_ID` 未设置时启动告警（日志实证 `WARNING: live run without EXPECT_ACCOUNT_ID`）。
+**事实**：`.env:2` `OANDA_ENV="practice"`（本地 shell 残留，cron 命令行未 source 它）；实盘 cron 实证为 `scheduled_runner_v3.py --live -a 1 --lots 8`（`-a 1` → profile1 live = `001-003-21515688-001`）；`_resolve_effective_lots()`（`runner:6938-6949`）优先级 CLI `--lots` > `run.env LIVE_LOT_SIZE` > 配置，cron 的 `--lots 8` 已覆盖 `LIVE_LOT_SIZE=8`；`EXPECT_ACCOUNT_ID` 未设置时启动告警（日志实证 `WARNING: live run without EXPECT_ACCOUNT_ID`）。
 
 **Files:**
 - Modify（可选）：`run.env` 新增 `EXPECT_ACCOUNT_ID=001-003-21515688-001`
 - Modify（文档）：`docs/HANDOFF_2026-11-27.md` 后续交接段或新增 `docs/env_consistency_notes.md`
 
-**Step 1: 核对**：确认 cron 实盘调用是否同时导出 `OANDA_ENV=live`；若否，记录 `--live` 标志与 env 之间的手数键选择差异，避免 live 名义手数误读 `DEMO_LOT_SIZE=5000`。
+**Step 1: 核对**：`--live` 标志直接走 live 配置，不依赖 `OANDA_ENV=live`；`DEMO_LOT_SIZE=5000` 仅 practice 路径读取，cron `--lots 8` 显式传值后不会被 env 文件覆盖。
 
 **Step 2: Owner 二选一**
 - (a) 开启账户守卫：`run.env` 写 `EXPECT_ACCOUNT_ID`，连接错账户直接退出；
@@ -301,7 +301,7 @@ DYNAMIC_LOT_MIN_SCALE=0.50
 | `python -m py_compile scheduled_runner_v3.py custom_strategy_v3.py get_mc_data.py utils/prob_zone_sizing.py` | 全部通过 |
 | `python -m pytest tests/test_mc_cache_failure_logging.py tests/test_netcap_boost_gate.py tests/test_prob_zone_fallback.py tests/test_atr_min_filter.py tests/test_dynamic_lot_tiers.py -q` | 新增全绿（unittest/pytest 均可） |
 | `python -m pytest tests/ -q` | 不新增失败；基线对照 `docs/HANDOFF_2026-11-27.md` §5（16F/194P 既有漂移不得扩大） |
-| dry-run：`python scheduled_runner_v3.py --live -a 2 --lots 4 --dry-run`（profile 2 live） | 出现 `[MC] Cached n/4` 或明确 `[MC] … unavailable`；`Skip low-vol` 计数；`[CONFIG] DYNAMIC_LOT … tier1=1.5ATR→0.75 tier2=2.5ATR→0.5`；`[NETCAP] MC=NO_MC_DATA → keep base cap` |
+| dry-run：`python scheduled_runner_v3.py --live -a 1 --lots 8 --dry-run`（对齐 cron 口径） | 出现 `[MC] Cached n/4` 或明确 `[MC] … unavailable`；`Skip low-vol` 计数；`[CONFIG] DYNAMIC_LOT … tier1=1.5ATR→0.75 tier2=2.5ATR→0.5`；`[NETCAP] MC=NO_MC_DATA → keep base cap` |
 | 远端连通：`curl -s …/api/latest/all.json` 取 `generated_utc` | 与 producer 最新日期一致；连续缺失超过 1 个工作日即触发 Task 1 告警排查 |
 
 ---
@@ -313,7 +313,7 @@ DYNAMIC_LOT_MIN_SCALE=0.50
 - [x] T3：prob 索引允许远程回源（只读，不放大手数）+ 过期 TTL 剔除 — 已实现
 - [x] T4.1：override 纳入 ATR 门槛；`ATR_MIN_FILTER_BYPASS_OVERRIDE` 默认 False — 已实现
 - [x] T4.2：**组合口径**：保留 6.0 pips + 0.045% 硬地板；新增相对历史软闸门（z ≤ −1.0，影子 log-only）— 已实现
-- [x] T5：档位 1.5→0.75、2.5→0.50；**Owner 授权直接 live**（不跑 practice 影子周）；名义手数/并发上限/每周期 1 笔不变
+- [x] T5：档位 1.5→0.75、2.5→0.50；**Owner 已按 cron 名义 8 手确认（tier1=6 / tier2=4，旧 4/2）**；直接 live；并发上限 4、每周期 1 笔、`--lots` 优先级不变
 - [x] T6：删除两个日历闭市辅助函数（grep 确认无引用）— 已实现
 - [x] T7：`EXPECT_ACCOUNT_ID` 默认关闭（文档化 + run.env 注释样例）；`-a n` 只选 profile 键，不等同账户硬校验；profile2 live 默认 `001-003-21515688-002`（以 OANDA 后台为准）
 - [ ] T8：外部仓任务另立会话执行（P0 pandas_ta 优先；本仓库代码不涉及）
@@ -345,7 +345,7 @@ DYNAMIC_LOT_MIN_SCALE=0.50
 | T2 | `scheduled_runner_v3.py` `_netcap_should_boost`（~L3001）+ 调用点（~L6658） | 按**原始标签**判定（不用 `_clean_mc_regime`，它会把 `NO_MC_DATA` 归一成 NEUTRAL）：仅 NEUTRAL(gap≥1.8)/STRONG_MOMENTUM 可提额；`NO_MC_DATA`/空/CONSOLIDATION 保持 base 并打印说明；STRONG_GAP 合成分支本就只认 `NEUTRAL` 精确值，不受影响 |
 | T3 | `utils/prob_zone_sizing.py` `load_prob_index` + `_remote_prob_bundle` + `_filter_fresh` | 本地无快照→远程 `get_mc_data` 回源；`pairs` 列表归一到 `XXX=X` 键；带 `belief.expires_utc` 的过期记录剔除；无 belief 旧记录保持宽容路径；异常一律 `{}` |
 | T4 | `custom_strategy_v3.py`：`__init__`（新增 2 参数）、`_atr_low_vol_gate`（新方法）、信号循环门槛块；`config_bot.py` L45-52 / profile3 dict；`config.py` L154-162 标注；`scheduled_runner_v3.py` 两处策略实例透传 | 硬地板 6.0 pips + 0.045%；override 旁路默认关；门槛脱离 `ENABLE_ATR_SLTP`；z ≤ −1.0 影子记录不阻断；`low_vol_atr` 计数 |
-| T5 | `run.env` §6（T1=1.5、T2=2.5、TIER1_SCALE=0.75、MIN=0.50）；`scheduled_runner_v3.py` 默认值/解析/`_dlot_scale_for_extension`/横幅 | 名义 8 手（cron `--lots 8`）：tier1 4→6、tier2 2→4；反向回调恒 1.0；异常 fail-open 1.0；提交前待 Owner 按 8 手口径确认 |
+| T5 | `run.env` §6（T1=1.5、T2=2.5、TIER1_SCALE=0.75、MIN=0.50）；`scheduled_runner_v3.py` 默认值/解析/`_dlot_scale_for_extension`/横幅 | 名义 8 手（cron `--lots 8`，Owner 已确认）：tier1 4→6、tier2 2→4；反向回调恒 1.0；异常 fail-open 1.0 |
 | T6 | `utils/trading_core.py`、`utils/utils.py` | 删除 `forex_market_closed()`；`trading_core.py` 移除未再使用的 `ZoneInfo` import；注释指回 `config_oanda.is_market_open()` |
 | T7 | `run.env` §2b | 守卫默认关闭，注释样例 `EXPECT_ACCOUNT_ID=001-003-21515688-002`；说明 `-a n` 仅选 profile 键 |
 
@@ -369,7 +369,7 @@ python -m py_compile scheduled_runner_v3.py custom_strategy_v3.py \
 python -m pytest tests/test_mc_cache_failure_logging.py tests/test_netcap_boost_gate.py \
     tests/test_prob_zone_fallback.py tests/test_atr_min_filter.py tests/test_dynamic_lot_tiers.py -q
 python -m pytest tests/ -q   # 对照 HANDOFF §5 基线，新增失败必须为 0
-python scheduled_runner_v3.py --live -a 2 --lots 4 --dry-run   # 观察横幅与门槛/MC 日志
+python scheduled_runner_v3.py --live -a 1 --lots 8 --dry-run   # 观察横幅与门槛/MC 日志（对齐 cron 口径）
 ```
 
 全绿后按 Task 粒度 commit（T1/T2/T3/T4/T5/T6/T7 分开），禁止把 T8（ai_training_cnn）混入本仓 commit。
@@ -377,7 +377,7 @@ python scheduled_runner_v3.py --live -a 2 --lots 4 --dry-run   # 观察横幅与
 ### 10.4 已知边界与后续
 
 - T4 软历史闸门当前仅影子；积累两周 `low_vol_relative_shadow` 计数后再决定是否强制。
-- T5 直接 live 后首周核对 `logs/lots_sizing_shadow_*.jsonl` 的 `size_units` 分布；若最深档 2 手导致单周期风险偏高，回退只需 `run.env DYNAMIC_LOT_MIN_SCALE=0.25`。
+- T5 直接 live 后首周核对 `logs/lots_sizing_shadow_*.jsonl` 的 `size_units` 分布；若最深档 4 手（名义 8）导致单周期风险偏高，回退只需 `run.env DYNAMIC_LOT_MIN_SCALE=0.25`（tier1 可单独保留 0.75）。
 - T8 外部仓（v685）待另开会话；证据锚点见 §8。
 
 ### 10.5 服务器验证记录（2026-11-30 实跑）
@@ -389,5 +389,5 @@ python scheduled_runner_v3.py --live -a 2 --lots 4 --dry-run   # 观察横幅与
   - Task 5：横幅 `DYNAMIC_LOT = ON tier1=1.5ATR→0.75 tier2=2.5ATR→0.5`。
   - Task 3：`[LOTS/PROB] MC prob index loaded: 28 pairs`。
   - 既有 R:R<1.2 跳过（0.14 / 0.08）属暂缓项，符合预期；本轮 `No qualifying signals → HOLD`，无新订单。
-- 待办核对：手动运行未带 `--lots 4` 时名义手数取 `run.env LIVE_LOT_SIZE=8`；cron 行必须确认带 `--lots 4`，或将 `LIVE_LOT_SIZE` 改回 4（前序 11-22 计划曾置 4，现文件为 8）。
+- 名义手数已核实并经 Owner 确认：crontab 行为 `--live -a 1 --lots 8`（profile1 live = `001-003-21515688-001`），`LIVE_LOT_SIZE=8` 与 CLI 一致；Task 5 按名义 8 手执行 tier1=6 / tier2=4。
 - 全量旧套件按 Owner 要求本轮不强制；基线对照见 `docs/HANDOFF_2026-11-27.md` §5。
