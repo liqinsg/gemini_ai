@@ -3017,18 +3017,17 @@ def _regime_tier_units(mc_regime: str, min_lot: int, max_lots: int) -> int:
 def _netcap_should_boost(global_mc: str, max_gap: float) -> bool:
     """CROSS_MAX_NET_PER_CCY 提额资格（2026-11-30 Task 2）。
 
-    只有拿到真实 regime 的快照才允许提额：
-      - NEUTRAL：横截面 gap ≥ 1.8 才提；
+    注意必须用**原始 regime 标签**判定，不能走 ``_clean_mc_regime``：
+    该函数把 ``NO_MC_DATA`` / 空值都归一为 NEUTRAL，会让"数据缺失"
+    被误读成"中性可提额"。规则：
       - STRONG_MOMENTUM：直接提；
-      - CONSOLIDATION / NO_MC_DATA / 其它：不提。
-
-    NO_MC_DATA（远程与本地都缺失、loader 抛错后的占位状态）禁止被当作
-    "非 CONSOLIDATION" 而触发 2→3 提额——数据缺席不能等于风险偏好。
+      - NEUTRAL：横截面 gap ≥ 1.8 才提；
+      - NO_MC_DATA / CONSOLIDATION / 空 / 其它：不提（数据缺席 ≠ 风险偏好）。
     """
-    reg = _clean_mc_regime(global_mc)
-    if reg == "STRONG_MOMENTUM":
+    raw = str(global_mc or "").strip().upper()
+    if raw == "STRONG_MOMENTUM":
         return True
-    if reg != "NEUTRAL":
+    if raw != "NEUTRAL":
         return False
     try:
         return float(max_gap) >= 1.8

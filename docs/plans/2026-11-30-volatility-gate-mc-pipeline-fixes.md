@@ -341,7 +341,7 @@ DYNAMIC_LOT_MIN_SCALE=0.50
 | Task | 文件 | 关键改动 |
 |---|---|---|
 | T1 | `scheduled_runner_v3.py` `_get_mc_item`（~L2658-2700） | ImportError/异常/空负载均打印 `[MC] PAIR unavailable: …`；`local_dir` 改为绝对 `PROJECT_ROOT/mc_results`；`debug=True`；返回契约不变（None） |
-| T2 | `scheduled_runner_v3.py` `_netcap_should_boost`（~L3001）+ 调用点（~L6629） | 仅 NEUTRAL(gap≥1.8)/STRONG_MOMENTUM 可提额；`NO_MC_DATA` 保持 base 并打印说明 |
+| T2 | `scheduled_runner_v3.py` `_netcap_should_boost`（~L3001）+ 调用点（~L6658） | 按**原始标签**判定（不用 `_clean_mc_regime`，它会把 `NO_MC_DATA` 归一成 NEUTRAL）：仅 NEUTRAL(gap≥1.8)/STRONG_MOMENTUM 可提额；`NO_MC_DATA`/空/CONSOLIDATION 保持 base 并打印说明；STRONG_GAP 合成分支本就只认 `NEUTRAL` 精确值，不受影响 |
 | T3 | `utils/prob_zone_sizing.py` `load_prob_index` + `_remote_prob_bundle` + `_filter_fresh` | 本地无快照→远程 `get_mc_data` 回源；`pairs` 列表归一到 `XXX=X` 键；带 `belief.expires_utc` 的过期记录剔除；无 belief 旧记录保持宽容路径；异常一律 `{}` |
 | T4 | `custom_strategy_v3.py`：`__init__`（新增 2 参数）、`_atr_low_vol_gate`（新方法）、信号循环门槛块；`config_bot.py` L45-52 / profile3 dict；`config.py` L154-162 标注；`scheduled_runner_v3.py` 两处策略实例透传 | 硬地板 6.0 pips + 0.045%；override 旁路默认关；门槛脱离 `ENABLE_ATR_SLTP`；z ≤ −1.0 影子记录不阻断；`low_vol_atr` 计数 |
 | T5 | `run.env` §6（T1=1.5、T2=2.5、TIER1_SCALE=0.75、MIN=0.50）；`scheduled_runner_v3.py` 默认值/解析/`_dlot_scale_for_extension`/横幅 | 名义 4 手：tier1→3、tier2→2（旧 2/1）；反向回调恒 1.0；异常 fail-open 1.0 |
