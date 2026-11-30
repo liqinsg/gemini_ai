@@ -293,7 +293,7 @@ DYNAMIC_LOT_MIN_SCALE=0.50
 
 | 项 | 结论 | 重估条件 |
 |---|---|---|
-| R:R < 1.2 硬门槛（SL 动态 / TP 静态不对称） | 暂缓；当前不挡单、只记录候选 R:R 分布 | ATR 门槛（Task 4）稳定两周后，用日志数据评估 TP 是否改 ATR 联动 |
+| ~~R:R < 1.2 硬门槛~~ **T9 已放开**（2026-11-30 Owner 拍板） | `ENABLE_MIN_RR_GATE=False`（config_bot 默认）→ 不再 `Skip: R:R … below 1.2`；`risk_reward` 仍计算并写入信号/审计；诊断行标注 `gate OFF — recorded only` | 如需恢复硬门：`ENABLE_MIN_RR_GATE=True`（config_bot.py / profile dict / `_PROFILE_CFG` 透传）；TP 是否改 ATR 联动另议 |
 | `EXPECT_ACCOUNT_ID` 强制开启 | 可选，见 Task 7 | 实盘账户数量增加或出现错账户事故时再开 |
 | 时钟/session 时段过滤 | 不做；F1/F2 已证明 OANDA tradeable 是唯一需要的闸口 | — |
 | `fx_jpy_joint_mc.py` 影子观察 | 维持 observation-only（`log_jpy_joint_observation` 不入决策） | 观察样本积累后再议 |
@@ -309,6 +309,7 @@ DYNAMIC_LOT_MIN_SCALE=0.50
 | `python -m pytest tests/ -q` | 不新增失败；基线对照 `docs/HANDOFF_2026-11-27.md` §5（16F/194P 既有漂移不得扩大） |
 | dry-run：`python scheduled_runner_v3.py --live -a 1 --lots 8 --dry-run`（对齐 cron 口径） | 出现 `[MC] Cached n/4` 或明确 `[MC] … unavailable`；`Skip low-vol` 计数；`[CONFIG] DYNAMIC_LOT … tier1=1.5ATR→0.75 tier2=2.5ATR→0.5`；`[NETCAP] MC=NO_MC_DATA → keep base cap` |
 | 裸跑默认 profile：`python scheduled_runner_v3.py --live --dry-run`（不带 `-a`） | 横幅 `Profile : profile1`、`Account : 001-003-21515688-001`，锁名含 `_p1.lock`；显式 `-a 2` 仍解析 `...002`（映射未改） |
+| R:R 硬门（T9 放开）：同一裸跑 | 诊断 `MIN_RR : 1.2 (gate OFF — recorded only)`；候选不再出现 `Skip: R:R … below 1.2`；`✅ VALID … | R:R x.xx` 仍记录数值；`ENABLE_MIN_RR_GATE=True` 可随时恢复 |
 | 远端连通：`curl -s …/api/latest/all.json` 取 `generated_utc` | 与 producer 最新日期一致；连续缺失超过 1 个工作日即触发 Task 1 告警排查 |
 
 ---
@@ -324,6 +325,7 @@ DYNAMIC_LOT_MIN_SCALE=0.50
 - [x] T6：删除两个日历闭市辅助函数（grep 确认无引用）— 已实现
 - [x] T7：`EXPECT_ACCOUNT_ID` 默认关闭（文档化 + run.env 注释样例）；`-a n` 只选 profile 键，不等同账户硬校验；profile2 live 默认 `001-003-21515688-002`（以 OANDA 后台为准）
 - [x] T7+（Owner 第三轮追加，v3 only）：runner `--profile/-a` 默认 `2` → `1`；裸 `--live` 默认落 profile1 = `...001`；`-a 2` → `...002` 映射保留；`scheduled_runner_v1441.py` 不动 — 已实现
+- [x] T9（Owner 拍板完全放开）：R:R < MIN_RR 硬门默认关闭 `ENABLE_MIN_RR_GATE=False`；rr 仍计算/记录/审计，不阻断；恢复置 True — 已实现（v3；legacy v1/v1441 不动）
 - [ ] T8：外部仓任务另立会话执行（P0 pandas_ta 优先；本仓库代码不涉及）
 
 ---
@@ -357,6 +359,7 @@ DYNAMIC_LOT_MIN_SCALE=0.50
 | T6 | `utils/trading_core.py`、`utils/utils.py` | 删除 `forex_market_closed()`；`trading_core.py` 移除未再使用的 `ZoneInfo` import；注释指回 `config_oanda.is_market_open()` |
 | T7 | `run.env` §2b | 守卫默认关闭，注释样例 `EXPECT_ACCOUNT_ID=001-003-21515688-002`；说明 `-a n` 仅选 profile 键 |
 | T7+ | `scheduled_runner_v3.py` argparse（L216） | `--profile/-a` 默认 `2`→`1`；裸 `--live` = profile1 `...001`；`-a 2` 仍映射 `...002`；`config_oanda.py:78` / `.env:17` 未改；v1441 不动；无新增测试（不影响 27 passed） |
+| T9 | `custom_strategy_v3.py`（ctor `min_rr_gate_enabled`；`ENABLE_MIN_RR_GATE` 解析；L1032 门控；rules 行）；`config_bot.py`（全局 `ENABLE_MIN_RR_GATE=False`/`MIN_RR=1.2` + `_GLOBAL_CONSTANT_KEYS` + profile1/profile3 镜像）；`config.py` 两处回退；`scheduled_runner_v3.py` 两处实例 kwargs + 诊断行 | R:R 硬门默认 OFF：`rr < MIN_RR` 不再 `continue`；`risk_reward` 仍写入信号与审计；诊断 `gate OFF — recorded only`；`True` 即恢复；legacy `custom_strategy.py`/`v1.py`/v1441 未动 |
 
 ### 10.2 新增测试文件
 
@@ -402,3 +405,4 @@ python scheduled_runner_v3.py --live --dry-run                 # T7+ 追加：�
 - 名义手数已核实并经 Owner 确认：crontab 行为 `--live -a 1 --lots 8`（profile1 live = `001-003-21515688-001`），`LIVE_LOT_SIZE=8` 与 CLI 一致；Task 5 按名义 8 手执行 tier1=6 / tier2=4。
 - 全量旧套件按 Owner 要求本轮不强制；基线对照见 `docs/HANDOFF_2026-11-27.md` §5。
 - Owner 追加（T7+，第三轮拍板，v3 only）：`scheduled_runner_v3.py:216` argparse `--profile/-a` 默认 `2`→`1`。**待服务器核实**：裸跑 `python scheduled_runner_v3.py --live --dry-run` 应显示 `Profile : profile1`、`Account : 001-003-21515688-001`、锁名 `…_p1.lock`；显式 `-a 2` 仍为 `...002`。该默认值不被 5 个新测试覆盖，27 passed 不受影响；`scripts/parallel_runner.sh` 裸 `--live --dry-run` 的隐式账户上下文由 profile2 变为 profile1（dry-run 不下单）。
+- T9（R:R 完全放开，待服务器核实）：`ENABLE_MIN_RR_GATE=False` 默认；诊断应显示 `MIN_RR : 1.2 (gate OFF — recorded only)`；候选不再出现 `Skip: R:R … below 1.2`，`✅ VALID … | R:R x.xx` 仍记录数值并进入信号 payload。注意放开后入场仍须过 MA 共识 / MACD / ATR 硬地板 / 组级最小对数；2026-11-30 07:44 周期 EUR_JPY、EUR_USD 死于 mixed_alignment（非 R:R），USD_CHF 是唯一被 R:R 0.05 拦住的候选。legacy `custom_strategy.py` / `custom_strategy_v1.py` / `scheduled_runner_v1441.py` 未改动。

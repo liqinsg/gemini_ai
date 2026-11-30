@@ -4196,6 +4196,7 @@ def _run_single_group(group_name: str, group_cfg: dict, global_scores: dict) -> 
             "ATR_MIN_FILTER_BYPASS_OVERRIDE", False
         ),
         atr_rel_vol_shadow=_PROFILE_CFG.get("ATR_REL_VOL_SHADOW", True),
+        min_rr_gate_enabled=_PROFILE_CFG.get("ENABLE_MIN_RR_GATE", False),
         min_strength_passing_pairs=group_cfg.get("MIN_STRENGTH_PASSING_PAIRS"),
         min_dominant_pairs=group_cfg.get("MIN_DOMINANT_PAIRS"),
         min_valid_pairs_to_trade=group_cfg.get("MIN_VALID_PAIRS_TO_TRADE"),
@@ -6750,6 +6751,7 @@ def run_cycle(dry_run: bool = None):
             "ATR_MIN_FILTER_BYPASS_OVERRIDE", False
         ),
         atr_rel_vol_shadow=_PROFILE_CFG.get("ATR_REL_VOL_SHADOW", True),
+        min_rr_gate_enabled=_PROFILE_CFG.get("ENABLE_MIN_RR_GATE", False),
     )
     print("\n" + "=" * 60)
     _diag_groups = [g["quote_ccy"] for g in _strategy_groups.values()]
@@ -6840,7 +6842,10 @@ def run_cycle(dry_run: bool = None):
         )
         print(f"  ATR_MIN_RELATIVE%    : {s.ATR_MIN_RELATIVE_PCT}%")
     print(f"  ENABLE_ATR_SLTP      : {getattr(_config_bot, 'ENABLE_ATR_SLTP', True)}")
-    print(f"  MIN_RR               : {s.MIN_RR}")
+    print(
+        f"  MIN_RR               : {s.MIN_RR} "
+        f"(gate {'ON — blocks' if getattr(s, 'ENABLE_MIN_RR_GATE', False) else 'OFF — recorded only'})"
+    )
     print(
         f"  ENABLE_MACRO_PROTEC  : {getattr(_config_bot, 'ENABLE_MACRO_PROTECTION', False)}"
     )

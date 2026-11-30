@@ -147,6 +147,9 @@ class BaseCurrencyTrendStrategy(Strategy):
         atr_min_relative_pct: float | None = None,
         atr_min_filter_bypass_override: bool | None = None,
         atr_rel_vol_shadow: bool | None = None,
+        # R:R 硬门总开关：False（默认，Owner 2026-11-30 拍板完全放开）= 只记录
+        # risk_reward 不阻断；True = 恢复 rr < MIN_RR 拒绝。
+        min_rr_gate_enabled: bool | None = None,
         # Group-level resonance overrides (for single-pair groups like CHF)
         min_strength_passing_pairs: int | None = None,
         min_dominant_pairs: int | None = None,
@@ -235,7 +238,19 @@ class BaseCurrencyTrendStrategy(Strategy):
         self.MIN_MARKET_STRENGTH = getattr(_config, "MIN_MARKET_STRENGTH", 0.03)
         self.FRONT_RUN_PIPS = getattr(_config, "FRONT_RUN_PIPS", 15)
         self.MACRO_PROTECTION_PIPS = getattr(_config, "MACRO_PROTECTION_PIPS", 10)
-        self.MIN_RR = getattr(_config, "MIN_RR", 1.2)
+        self.MIN_RR = getattr(
+            _config_bot, "MIN_RR", getattr(_config, "MIN_RR", 1.2)
+        )
+        # R:R 硬门：默认 OFF（放开），MIN_RR 仅用于记录/展示；True 才拦截。
+        self.ENABLE_MIN_RR_GATE = (
+            min_rr_gate_enabled
+            if min_rr_gate_enabled is not None
+            else getattr(
+                _config_bot,
+                "ENABLE_MIN_RR_GATE",
+                getattr(_config, "ENABLE_MIN_RR_GATE", False),
+            )
+        )
         self.ATR_PERIOD = getattr(_config, "ATR_PERIOD", 14)
         self.ATR_HISTORY_LOOKBACK = getattr(_config, "ATR_HISTORY_LOOKBACK", 50)
         self.ATR_SL_MULTIPLIER_NORMAL = getattr(
@@ -1014,9 +1029,13 @@ class BaseCurrencyTrendStrategy(Strategy):
             target_type = f"Fixed 6R/W-constrained tail target ({self.ATR_RR_MULTIPLE:.1f}R)"
             reward = abs(tp - entry)
             rr = reward / risk if risk > 0 else 0.0
-            if rr < self.MIN_RR:
+            if self.ENABLE_MIN_RR_GATE and rr < self.MIN_RR:
                 print(f"    → Skip: R:R {rr:.2f} below {self.MIN_RR}")
                 continue
+            if not self.ENABLE_MIN_RR_GATE:
+                print(
+                    f"    → R:R gate OFF | R:R {rr:.2f} recorded (not blocking)"
+                )
 
             mode_tag = "[OVERRIDE]" if is_override else "[NORMAL]"
             print(f"    ✅ VALID {mode_tag}: {direction} {pair} | R:R {rr:.2f}")
@@ -1349,6 +1368,7 @@ RULES SUMMARY — quote_ccy={self.quote_ccy}:
   • Timeframes aligned: {_align_mode}
   • Dominance ratio: enabled={self.DOMINANCE_RATIO_ENABLED}, ratio≥{self.DOMINANCE_RATIO_THRESHOLD}
   • Override mode: enabled={self.DOMINANCE_OVERRIDE_ENABLED}, ratio≥{self.DOMINANCE_OVERRIDE_THRESHOLD}
+  • R:R gate: {'ON (rr<' + str(self.MIN_RR) + ' blocks)' if self.ENABLE_MIN_RR_GATE else 'OFF (rr recorded only, not blocking)'}
   • Pip size: {self.pip}
 """
 

@@ -61,6 +61,8 @@ SPREAD_PIPS = 3  # conservative spread buffer added to SL
 # add this alias (it does not rename anything else).
 SL_PIPS = SL_BUFFER_PIPS
 MIN_RR = 1.2
+# R:R 硬门回退（v3 主源 config_bot.ENABLE_MIN_RR_GATE，默认 False = 放开，只记录不阻断）
+ENABLE_MIN_RR_GATE = False
 # ==========================================
 # RISK LEVEL (1 = safest, 10 = most aggressive)
 # Controls position size per trade.
@@ -173,6 +175,7 @@ JPY_PIP = 0.01
 MIN_MARKET_STRENGTH = 0.03
 FRONT_RUN_PIPS = 15
 MIN_RR = 1.2
+ENABLE_MIN_RR_GATE = False  # v3 主源 config_bot；默认 False = 放开，rr 仅记录
 # --- JPYTrendStrategy ATR-based SL/TP (only used when ENABLE_ATR_SLTP=True) ---
 JPY_ATR_PERIOD = 14
 JPY_ATR_HISTORY_LOOKBACK = 50

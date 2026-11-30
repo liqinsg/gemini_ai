@@ -50,6 +50,10 @@ ATR_MIN_RELATIVE_PCT = 0.045
 ATR_MIN_FILTER_BYPASS_OVERRIDE = False
 ATR_REL_VOL_SHADOW = True
 ATR_REL_Z_FLOOR = -1.0
+# R:R 最小收益风险比硬门：2026-11-30 Owner 拍板完全放开。
+# False（默认）= 只记录 risk_reward，不阻断信号；True = 恢复 rr < MIN_RR 拒绝。
+ENABLE_MIN_RR_GATE = False
+MIN_RR = 1.2
 DEBUG_MODE = False
 NO_COOLDOWN = True
 DEMO_LOT_SIZE = 10000
@@ -131,6 +135,7 @@ _GLOBAL_CONSTANT_KEYS: tuple[str, ...] = (
     "USE_MACD", "MACD_TF_PARAMS",
     "STRATEGY_GROUPS", "D_STRATEGY_GROUPS", "EXCLUDE_CURRENCIES_GLOBAL",
     "ENABLE_ATR_MINIMUM_FILTER", "ATR_MIN_PIPS", "ATR_MIN_RELATIVE_PCT",
+    "ENABLE_MIN_RR_GATE", "MIN_RR",
     "EARLY_EXIT_MIN_HOLD_MINUTES", "EARLY_EXIT_OVERRIDE_MIN_HOLD_MINUTES",
     "EARLY_EXIT_OVERRIDE_DISABLE_RUNNER_CLOSE",
     "EARLY_EXIT_REQUIRE_MA_ALIGNED_NORMAL", "EARLY_EXIT_REQUIRE_MA_ALIGNED_OVERRIDE",
@@ -162,6 +167,7 @@ PROFILE_CFG = {
         "min_hold_minutes": 180,
         "min_hold_override_minutes": 10080,
         "rr_min": 1.2,
+        "ENABLE_MIN_RR_GATE": False,
         "atr_min_pips": 6.0,
         "use_macd": True,
         "trade_jpy_only": True,
@@ -266,6 +272,7 @@ PROFILE_CFG = {
         "ATR_MIN_FILTER_BYPASS_OVERRIDE": False,
         "ATR_REL_VOL_SHADOW": True,
         "ATR_REL_Z_FLOOR": -1.0,
+        "ENABLE_MIN_RR_GATE": False,
         "WEIGHT_STRENGTH": 0.40,
         "WEIGHT_RSI": 0.15,
         "WEIGHT_ADX": 0.15,
