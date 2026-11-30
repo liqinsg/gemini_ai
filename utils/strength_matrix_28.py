@@ -23,6 +23,7 @@ import json
 import os
 import time
 from dataclasses import dataclass, field
+from itertools import combinations
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -60,6 +61,12 @@ LONG_TFS = ("H4", "D1")
 TF_GRANULARITY = {"M15": "M15", "M30": "M30", "H1": "H1", "H4": "H4", "D1": "D", "D": "D"}
 MIN_PAIRS = 24
 REQUIRED_CCY = ("USD", "EUR", "GBP", "JPY", "AUD", "CHF")
+# ---------- 货币方向一致性（T1） ----------
+# 6 货币两两去自乘/去重 = C(6,2) = 15 对；仅用于计算每货币方向一致性，
+# 不扩候选池（候选池仍由 STRENGTH_PAIRS 决定）。
+CONSISTENCY_CCY = ("EUR", "USD", "GBP", "AUD", "JPY", "CHF")
+CONSISTENCY_PAIR_COUNT = 5  # 每个货币出现在另外 5 个交叉对
+DEFAULT_CONSISTENCY = 1.0  # 缺失/未覆盖 → fail-open，不惩罚
 HALF_LIFE_SEC = 6 * 3600
 DEFAULT_BASKET_WEIGHT = 0.15
 CLIP_MULT_LOW, CLIP_MULT_HIGH = 0.5, 1.5
@@ -243,6 +250,81 @@ def _bucketize(pairs: Dict[str, PairMomentum], attr: str) -> Dict[str, float]:
     return {k: float(np.mean(v)) for k, v in buckets.items() if v}
 
 
+# ---------- 货币方向一致性（T1） ----------
+def consistency_pairs(universe: Optional[List[str]] = None) -> List[str]:
+    """6 货币两两去重的 15 对，按 28 对 universe 的规范朝向归一。
+
+    例：universe 用 ``GBP_USD`` / ``AUD_USD`` / ``CHF_JPY``，则组合 (USD,GBP) 归一到
+    ``GBP_USD``、(JPY,CHF) 归一到 ``CHF_JPY``，从而保证输出是 28 对的子集。
+    未在 universe 覆盖的组合保留字典序朝向，交由覆盖校验标记缺失。
+    """
+    univ = set(universe) if universe is not None else set(load_universe())
+    out: List[str] = []
+    for a, b in combinations(CONSISTENCY_CCY, 2):
+        ab, ba = f"{a}_{b}", f"{b}_{a}"
+        if ab in univ:
+            out.append(ab)
+        elif ba in univ:
+            out.append(ba)
+        else:
+            out.append(ab)
+    return out
+
+
+def assert_consistency_subset(universe: Optional[List[str]] = None) -> bool:
+    """硬前置断言：15 对必须全部落在 28 对 universe 内。违反即抛 AssertionError。"""
+    univ = set(universe) if universe is not None else set(load_universe())
+    pairs = consistency_pairs(univ)
+    missing = [p for p in pairs if p not in univ]
+    assert not missing, f"consistency pairs not in 28-pair universe: {missing}"
+    assert len(pairs) == 15, f"expected 15 consistency pairs, got {len(pairs)}"
+    return True
+
+
+def _pair_trend(pm: Optional[PairMomentum]) -> Optional[str]:
+    """单对 K 线趋势方向：blended>0 → 基准货币强 → 'UP'；否则 'DOWN'；无数据 → None。"""
+    if pm is None or pm.blended is None:
+        return None
+    return "UP" if pm.blended > 0 else "DOWN"
+
+
+def compute_ccy_consistency(
+    pair_momentum: Dict[str, PairMomentum],
+    universe: Optional[List[str]] = None,
+) -> Tuple[Dict[str, float], Dict[str, Dict[str, int]]]:
+    """每货币在其 5 个交叉对中的方向一致性。
+
+    返回 ``(consistency, counts)``：
+      - ``consistency[ccy] = max(up_count, down_count) / 5``；
+      - 该货币任一交叉对缺失数据或不在 28 对覆盖 → ``consistency = 1.0``（fail-open，不惩罚）；
+      - ``counts[ccy] = {"up": x, "down": y, "missing": z}``。
+    """
+    counts: Dict[str, Dict[str, int]] = {
+        c: {"up": 0, "down": 0, "missing": 0} for c in CONSISTENCY_CCY
+    }
+    for inst in consistency_pairs(universe):
+        base, quote = inst.split("_")
+        if base not in counts or quote not in counts:
+            continue
+        trend = _pair_trend(pair_momentum.get(inst))
+        for ccy, is_base in ((base, True), (quote, False)):
+            entry = counts[ccy]
+            if trend is None:
+                entry["missing"] += 1
+            elif (trend == "UP") == is_base:
+                entry["up"] += 1
+            else:
+                entry["down"] += 1
+    consistency: Dict[str, float] = {}
+    for ccy, e in counts.items():
+        consistency[ccy] = (
+            DEFAULT_CONSISTENCY
+            if e["missing"] > 0
+            else max(e["up"], e["down"]) / CONSISTENCY_PAIR_COUNT
+        )
+    return consistency, counts
+
+
 # ---------- 时间基 EMA ----------
 class TimeEma:
     """按经过秒数调整 alpha 的强弱衰减；状态持久化到 JSON（仅观察层，不读写 risk_state）。"""
@@ -302,6 +384,8 @@ class StrengthReport:
     ccy_blended: Dict[str, float]
     coverage: float
     errors: List[str] = field(default_factory=list)
+    ccy_consistency: Dict[str, float] = field(default_factory=dict)
+    ccy_trend: Dict[str, Dict[str, int]] = field(default_factory=dict)
 
     def alignment(self, inst: str, side: str) -> float:
         """候选对齐分：BUY 正 = base 强于 quote；SELL 取反。"""
@@ -309,15 +393,32 @@ class StrengthReport:
         s = float(self.ccy_blended.get(base, 0.0)) - float(self.ccy_blended.get(quote, 0.0))
         return s if str(side).upper() in ("BUY", "LONG") else -s
 
+    def ccy_trend_lines(self) -> str:
+        """每货币方向一致性审计行（强→弱排序）。
+
+        格式：``[CCY-TREND] GBP: UP=3 DOWN=2 → consistency=0.60``
+        """
+        ranked = sorted(
+            self.ccy_consistency.items(), key=lambda kv: kv[1], reverse=True
+        )
+        return "\n".join(
+            f"[CCY-TREND] {ccy}: UP={self.ccy_trend.get(ccy, {}).get('up', 0)} "
+            f"DOWN={self.ccy_trend.get(ccy, {}).get('down', 0)} "
+            f"→ consistency={cons:.2f}"
+            for ccy, cons in ranked
+        )
+
     def ranking_lines(self, top: int = 4) -> str:
         ranked = sorted(self.ccy_blended.items(), key=lambda kv: kv[1], reverse=True)
         strong = ", ".join(f"{c}:{v:+.2f}" for c, v in ranked[:top])
         weak = ", ".join(f"{c}:{v:+.2f}" for c, v in ranked[-top:])
-        return (
+        head = (
             f"[STRENGTH28] status={self.status} coverage={self.pairs_done}/{self.pairs_total} "
             f"({self.coverage:.0%}) missing_ccy={self.missing_ccy or 'none'}\n"
             f"[STRENGTH28] strong: {strong}\n[STRENGTH28] weak:   {weak}"
         )
+        trend = self.ccy_trend_lines()
+        return f"{head}\n{trend}" if trend else head
 
     def to_record(self) -> Dict[str, Any]:
         return {
@@ -341,6 +442,8 @@ class StrengthReport:
             "ccy_short": {k: round(v, 6) for k, v in self.ccy_short.items()},
             "ccy_long": {k: round(v, 6) for k, v in self.ccy_long.items()},
             "ccy_blended": {k: round(v, 6) for k, v in self.ccy_blended.items()},
+            "ccy_consistency": {k: round(v, 4) for k, v in self.ccy_consistency.items()},
+            "ccy_trend": {k: dict(v) for k, v in self.ccy_trend.items()},
             "errors": self.errors,
         }
 
@@ -399,6 +502,14 @@ def build_report(
     coverage = len(pairs) / len(universe) if universe else 0.0
     status = "OK" if (len(pairs) >= MIN_PAIRS and not missing_ccy) else "INCOMPLETE"
 
+    # T1 硬前置：15 对必须 ⊆ 28 对 universe；违反仅告警 + fail-open，不中断主链路。
+    try:
+        assert_consistency_subset(universe)
+    except AssertionError as _cov_exc:
+        errors.append(str(_cov_exc))
+        print(f"[STRENGTH28] {_cov_exc}")
+    ccy_consistency, ccy_trend = compute_ccy_consistency(pairs, universe)
+
     from datetime import datetime, timezone
 
     return StrengthReport(
@@ -414,6 +525,8 @@ def build_report(
         ccy_blended=ccy_blended,
         coverage=coverage,
         errors=errors,
+        ccy_consistency=ccy_consistency,
+        ccy_trend=ccy_trend,
     )
 
 

@@ -3055,6 +3055,22 @@ def _next_ladder_units(cur_units: int, min_lot: int, cap_units: int) -> int | No
     return None
 
 
+def _first_entry_units_fallback() -> int:
+    """首仓基准缺失（无历史 tag/comment）时的回退值 = ``LIVE_LOT_SIZE``。
+
+    读取 run.env ``LIVE_LOT_SIZE`` / ``DEMO_LOT_SIZE``（按当前环境）→ config_bot
+    默认。刻意忽略 CLI --lots：本回退代表"配置的名义首仓手数"，与补仓规则
+    v3.1 的"无历史回退 LIVE_LOT_SIZE"约定一致。
+    """
+    is_live = os.environ.get("OANDA_ENV", "practice").lower() in ("live", "real")
+    key = "LIVE_LOT_SIZE" if is_live else "DEMO_LOT_SIZE"
+    default = 10 if is_live else 1000
+    try:
+        return max(1, int(_env_or_config(key, default, value_type=int)))
+    except Exception:
+        return default
+
+
 PROJECT_ROOT = Path(__file__).resolve().parent
 
 
@@ -4331,6 +4347,172 @@ def _count_open_override_trades() -> int:
 
 
 # -------------------------------------------
+# T2: 篮子择单增强打分（norm_dom / pair_consistency / dir_purity）
+# -------------------------------------------
+_NORM_DOM_DENOM = 3.0  # dominance 归一化分母（Q4：先写死，待实盘日志校准）
+_THEME_TOP_N = 2  # T3: 强/弱主题簇各自最多入选候选数（组内按 adjusted_score 降序，不足则取实际数量）
+
+
+def _strength_of(global_scores: dict | None, ccy: str) -> float | None:
+    if not global_scores:
+        return None
+    val = global_scores.get(ccy)
+    return None if val is None else float(val)
+
+
+def _global_max_gap(global_scores: dict | None) -> float:
+    """R7: 本轮 15 对中 abs(base_strength - quote_strength) 的最大值（不可用 → 0）。"""
+    if not global_scores:
+        return 0.0
+    pairs = _s28.consistency_pairs() if _S28_AVAILABLE else []
+    mx = 0.0
+    for p in pairs:
+        b, q = p.split("_")
+        sb, sq = _strength_of(global_scores, b), _strength_of(global_scores, q)
+        if sb is not None and sq is not None:
+            mx = max(mx, abs(sb - sq))
+    return mx
+
+
+def _group_gap_medians(global_scores: dict | None) -> dict:
+    """按 quote 货币分组，返回 {quote: median(|base_strength - quote_strength|)}。
+
+    与 custom_strategy_v3._apply_dominance_ratio_filter 口径一致（组内各对 gap 的
+    中位数；偶数取中间两项均值）。缺数据的分组不进入结果（调用方 fail-open）。
+    """
+    medians: dict = {}
+    if not global_scores:
+        return medians
+    groups: dict = {}
+    for p in getattr(_config_bot, "STRENGTH_PAIRS", []) or []:
+        if "_" not in p:
+            continue
+        groups.setdefault(p.split("_")[1], []).append(p)
+    for quote, plist in groups.items():
+        gaps = []
+        for p in plist:
+            b, q = p.split("_")
+            sb, sq = _strength_of(global_scores, b), _strength_of(global_scores, q)
+            if sb is not None and sq is not None:
+                gaps.append(abs(sb - sq))
+        if not gaps:
+            continue
+        gaps.sort()
+        n = len(gaps)
+        medians[quote] = (
+            gaps[n // 2] if n % 2 == 1 else (gaps[n // 2 - 1] + gaps[n // 2]) / 2
+        )
+    return medians
+
+
+def _pair_dominance_ratio(
+    pair: str, global_scores: dict | None, group_medians: dict | None = None
+) -> float:
+    """该对相对其 quote 分组 gap 中位数的 dominance ratio；不可用 → 1.0（fail-open）。"""
+    if "_" not in pair or not global_scores:
+        return 1.0
+    base, quote = pair.split("_")
+    sb, sq = _strength_of(global_scores, base), _strength_of(global_scores, quote)
+    if sb is None or sq is None:
+        return 1.0
+    medians = (
+        group_medians if group_medians is not None else _group_gap_medians(global_scores)
+    )
+    median = medians.get(quote)
+    if not median or median <= 1e-6:
+        return 1.0
+    return abs(sb - sq) / median
+
+
+def _adjusted_components(
+    sig: dict,
+    global_scores: dict | None,
+    group_medians: dict | None = None,
+    global_max_gap: float | None = None,
+) -> tuple[float, float, float, float, float]:
+    """返回 (adjusted_score, norm_dom, pair_consistency, dir_purity, dominance_ratio)。
+
+    - ``norm_dom = min(dominance_ratio / 3.0, 1.0)``；
+    - ``pair_consistency = ccy_consistency[base] × ccy_consistency[quote]``；
+    - ``dir_purity = |strength_score| / global_max_gap``（gap==0 → 0.5）；
+    - STRENGTH28 不可用/缺失 → 回退 ``adjusted_score = norm_dom``（另两项权重归零）。
+    """
+    pair = str(sig.get("pair", "") or "")
+    dom_ratio = _pair_dominance_ratio(pair, global_scores, group_medians)
+    norm_dom = min(dom_ratio / _NORM_DOM_DENOM, 1.0) if _NORM_DOM_DENOM > 0 else 1.0
+
+    report = _GLOBAL_REPORT_28
+    if not (_S28_AVAILABLE and report is not None) or "_" not in pair:
+        return (float(norm_dom), float(norm_dom), 1.0, 0.5, float(dom_ratio))
+
+    base, quote = pair.split("_")
+    pair_consistency = float(report.ccy_consistency.get(base, 1.0)) * float(
+        report.ccy_consistency.get(quote, 1.0)
+    )
+    max_gap = _global_max_gap(global_scores) if global_max_gap is None else global_max_gap
+    ss = abs(float(sig.get("strength_score") or 0.0))
+    dir_purity = min(ss / max_gap, 1.0) if max_gap > 0 else 0.5
+
+    w_dom = float(getattr(_config_bot, "WEIGHT_DOMINANCE", 0.50))
+    w_cons = float(getattr(_config_bot, "WEIGHT_CONSISTENCY", 0.30))
+    w_pur = float(getattr(_config_bot, "WEIGHT_PURITY", 0.20))
+    adj = w_dom * norm_dom + w_cons * pair_consistency + w_pur * dir_purity
+    return (
+        float(adj),
+        float(norm_dom),
+        float(pair_consistency),
+        float(dir_purity),
+        float(dom_ratio),
+    )
+
+
+def _theme_clusters(
+    pairs: list,
+    adj_by_pair: dict,
+    global_scores: dict | None,
+    top_n: int,
+) -> tuple:
+    """T3 主题簇识别 + 组内 TOP-N 限额（纯函数，便于验证）。
+
+    返回 ``(strong_ccy, weak_ccy, label_of, elim_reason)``：
+      - ``strong_ccy`` / ``weak_ccy`` = 六货币中 strength 最强 / 最弱（可用 < 2 → 均 None）；
+      - ``label_of[pair]`` ∈ {"STRONG", "WEAK", "NEUTRAL"}，**互斥**：强主题优先于弱主题
+        （消除「某对同时含 #1 与 #6」的二义，见 REVIEW §8 R4）；
+      - ``elim_reason[pair]`` = 因超出组内 TOP-N 被淘汰的簇名（仅 STRONG/WEAK 会淘汰）。
+    中性对（两边都非 #1/#6）不占名额、永不淘汰。
+    """
+    if not (global_scores and _S28_AVAILABLE):
+        return (None, None, {}, {})
+    _avail = [
+        (c, _strength_of(global_scores, c)) for c in _s28.CONSISTENCY_CCY
+    ]
+    _avail = [(c, v) for c, v in _avail if v is not None]
+    if len(_avail) < 2:
+        return (None, None, {}, {})
+    _avail.sort(key=lambda t: t[1], reverse=True)
+    strong, weak = _avail[0][0], _avail[-1][0]
+
+    label_of: dict = {}
+    for p in pairs:
+        legs = set(str(p).split("_")) if "_" in str(p) else set()
+        if strong in legs:
+            label_of[p] = "STRONG"
+        elif weak in legs:
+            label_of[p] = "WEAK"
+        else:
+            label_of[p] = "NEUTRAL"
+
+    elim: dict = {}
+    for tname in ("STRONG", "WEAK"):
+        members = [p for p in pairs if label_of.get(p) == tname]
+        members.sort(key=lambda p: adj_by_pair.get(p, 0.0), reverse=True)
+        for idx, p in enumerate(members):
+            if idx >= top_n:
+                elim[p] = tname
+    return (strong, weak, label_of, elim)
+
+
+# -------------------------------------------
 # Global ranking → pick TOP signal across all groups
 # -------------------------------------------
 def _pick_global_basket(
@@ -4338,6 +4520,7 @@ def _pick_global_basket(
     max_entries: int = 1,
     open_net: dict | None = None,
     held: set | None = None,
+    global_scores: dict | None = None,
 ) -> list[dict]:
     """
     Rank all signals across ALL groups by abs(strength_score) × MC weights,
@@ -4376,25 +4559,139 @@ def _pick_global_basket(
     if not all_entries:
         return []
 
-    def _ranking_score(e):
-        base = abs(e["signal"]["strength_score"])
-        mc = e["signal"].get("mc_conflict")
+    # T2: 增强打分（norm_dom / pair_consistency / dir_purity）；STRENGTH28 不可用 →
+    # adjusted_score = norm_dom（另两项权重归零，见 REVIEW §8 Q4）。
+    _pair_sel = bool(getattr(_config_bot, "PAIR_SELECTION_ENABLED", True))
+    _gm = _group_gap_medians(global_scores)
+    _gmax = _global_max_gap(global_scores)
+    _comp: dict[int, tuple] = {
+        id(_e): _adjusted_components(_e["signal"], global_scores, _gm, _gmax)
+        for _e in all_entries
+    }
+
+    def _mc_weight(sig):
+        mc = sig.get("mc_conflict")
         if mc == "SEVERE":
-            base *= mc_sev_w
-        elif mc == "MODERATE":
-            base *= mc_mod_w
-        # P1: 28 对横截面对齐分轻量加权（乘子截断在 0.5–1.5；报告缺失/覆盖不全 → 1.0）
+            return mc_sev_w
+        if mc == "MODERATE":
+            return mc_mod_w
+        return 1.0
+
+    def _adj_factor(e):
+        if _pair_sel:
+            return _comp[id(e)][0]
+        # 旧行为回退：s28 乘子（截断 0.5–1.5；报告缺失/覆盖不全 → 1.0）
         if _S28_AVAILABLE and _GLOBAL_REPORT_28 is not None:
-            base *= _s28.basket_multiplier(
+            return _s28.basket_multiplier(
                 _GLOBAL_REPORT_28,
                 e["signal"].get("pair", ""),
                 e["signal"].get("action", ""),
             )
-        return base
+        return 1.0
+
+    def _ranking_score(e):
+        return (
+            abs(e["signal"]["strength_score"])
+            * _mc_weight(e["signal"])
+            * _adj_factor(e)
+        )
 
     all_entries.sort(
-        key=lambda e: (_ranking_score(e), e["signal"]["pair"]), reverse=True
+        key=lambda e: (
+            _ranking_score(e),
+            _comp[id(e)][2],  # 同分破序：pair_consistency
+            _comp[id(e)][3],  # → dir_purity
+            _comp[id(e)][4],  # → dominance_ratio
+            e["signal"]["pair"],
+        ),
+        reverse=True,
     )
+
+    # T3: 主题簇（#1 最强 / #6 最弱）→ 组内 TOP-N；中性对独立、与主题互斥。
+    #      仅当 pair-selection 开启且 global_scores 可用时启用；否则全量进池（fail-open）。
+    _adj_by_pair = {e["signal"].get("pair", ""): _comp[id(e)][0] for e in all_entries}
+    _strong_ccy, _weak_ccy, _theme_of, _theme_elim = (None, None, {}, {})
+    if _pair_sel and global_scores:
+        _strong_ccy, _weak_ccy, _theme_of, _theme_elim = _theme_clusters(
+            list(_adj_by_pair.keys()), _adj_by_pair, global_scores, _THEME_TOP_N
+        )
+    _theme_active = bool(_theme_of)
+
+    # T2 审计日志：每个候选的三维分数与名次
+    _s28_state = (
+        "ON"
+        if (_S28_AVAILABLE and _GLOBAL_REPORT_28 is not None)
+        else "OFF/fallback→norm_dom"
+    )
+    print(
+        f"\n[RANKING] adjusted_score (enabled={_pair_sel}, STRENGTH28={_s28_state}) "
+        f"= {float(getattr(_config_bot,'WEIGHT_DOMINANCE',0.5)):.2f}×norm_dom "
+        f"+ {float(getattr(_config_bot,'WEIGHT_CONSISTENCY',0.3)):.2f}×pair_consistency "
+        f"+ {float(getattr(_config_bot,'WEIGHT_PURITY',0.2)):.2f}×dir_purity"
+    )
+    for _i, _e in enumerate(all_entries, 1):
+        _sig = _e["signal"]
+        _adj, _nd, _cons, _pur, _dom = _comp[id(_e)]
+        print(
+            f"  [RANKING] {_sig.get('pair',''):<7} {_sig.get('action',''):<4} — "
+            f"adj={_adj:.2f} norm_dom={_nd:.2f} consistency={_cons:.2f} "
+            f"purity={_pur:.2f} (dom={_dom:.2f}) → RANK #{_i}"
+        )
+
+    # T3 主题日志：THEME（强/弱簇 TOP-N 入选/淘汰）+ NEUTRAL（独立不占名额）
+    if _theme_active:
+        print(
+            f"\n[THEME] #1-strong={_strong_ccy} | #6-weak={_weak_ccy} "
+            f"→ theme cap {_THEME_TOP_N}/cluster"
+        )
+        for _tname, _label in (
+            ("STRONG", f"{_strong_ccy}-Strong"),
+            ("WEAK", f"{_weak_ccy}-Weak"),
+        ):
+            _members = [
+                e for e in all_entries
+                if _theme_of.get(e["signal"].get("pair", "")) == _tname
+            ]
+            if not _members:
+                continue
+            _members.sort(key=lambda e: _comp[id(e)][0], reverse=True)
+            print(
+                f"[THEME] {_label} ({len(_members)} candidates) "
+                f"→ TOP {min(_THEME_TOP_N, len(_members))} RANKED"
+            )
+            for _idx, _e in enumerate(_members, 1):
+                _sig = _e["signal"]
+                _adj, _cons = _comp[id(_e)][0], _comp[id(_e)][2]
+                if _idx <= _THEME_TOP_N:
+                    print(
+                        f"  ✓ {_sig.get('pair','')} {_sig.get('action','')} — "
+                        f"adj={_adj:.2f} consistency={_cons:.2f} → RANK #{_idx}"
+                    )
+                else:
+                    print(
+                        f"  ✗ {_sig.get('pair','')} {_sig.get('action','')} — "
+                        f"adj={_adj:.2f} consistency={_cons:.2f} → "
+                        f"RANK #{_idx} (theme cap {_THEME_TOP_N})"
+                    )
+        for _e in all_entries:
+            if _theme_of.get(_e["signal"].get("pair", "")) == "NEUTRAL":
+                _sig = _e["signal"]
+                print(
+                    f"[NEUTRAL] {_sig.get('pair','')} — neither #{_strong_ccy} strong "
+                    f"nor #{_weak_ccy} weak → independent evaluation"
+                )
+
+    _eligible = [
+        e for e in all_entries if e["signal"].get("pair", "") not in _theme_elim
+    ]
+    if _theme_active and _eligible:
+        print(
+            "Final ranking: "
+            + ", ".join(
+                f"{e['signal'].get('pair','')} #{_i}"
+                for _i, e in enumerate(_eligible, 1)
+            )
+        )
 
     net = dict(open_net or {})
     held_now = set(held or ())
@@ -4412,7 +4709,7 @@ def _pick_global_basket(
         _net_str = ", ".join(f"{c}:{v:+d}" for c, v in sorted(net.items()))
         print(f"  [NET from open] {_net_str}")
 
-    for i, entry in enumerate(all_entries):
+    for i, entry in enumerate(_eligible):
         sig = entry["signal"]
         pair = sig["pair"]
         action = sig["action"]
@@ -4482,6 +4779,9 @@ def _pick_global_basket(
             print(
                 f"  {i+1}. {pair} {action} score={sig['strength_score']:+.4f} → [NET CAP {cap_hit}] {_tag}{_mc_tag}"
             )
+            print(
+                f"  [NETCAP] {pair} — selected but blocked by per-ccy net cap={cap}"
+            )
             skipped_due_to_cap += 1
             continue
 
@@ -4497,6 +4797,11 @@ def _pick_global_basket(
 
         if len(basket) >= max_entries:
             break
+
+    _sel_str = ", ".join(
+        f"{e['signal']['pair']} {e['signal']['action']}" for e in basket
+    ) or "(none)"
+    print(f"--max-entries={max_entries} → SELECTED: {_sel_str}")
 
     _summary = []
     if skipped_due_to_held:
@@ -5019,6 +5324,20 @@ def _execute_single_signal(
             f"{type(_rb_exc).__name__}: {_rb_exc}"
         )
 
+    # ---- T4 Step 1: 记录首仓实际成交手数 first_entry_units ---------------
+    # 在此单的 clientExtensions.comment 最前写入 `feu=<提交手数>`，作为补仓
+    # 规则 v3.1 的"首仓基准"；读取不到历史时回退 LIVE_LOT_SIZE。刻意放在注释
+    # 最前，避免 128 字符截断（MC_CONFLICT / DLOT 后缀可能撑满注释）把它截掉。
+    try:
+        strategy_comment = f"feu={int(_order_units)}|{strategy_comment}"
+        sig["comment"] = strategy_comment
+        print(f"  [POSITION] No position → opening {int(_order_units)} units")
+        print(
+            f"  [POSITION] first_entry_units recorded: {pair} = {int(_order_units)} units"
+        )
+    except Exception as _feu_exc:  # noqa: BLE001
+        print(f"  [POSITION] first_entry_units record skipped (non-fatal): {_feu_exc}")
+
     # ---- Stage C 影子日志：记录完整入场决策链（log-only，下单前）----------
     # 记录最终 units、SL 距离、强度、MC 冲突、override、exit_mode、动态仓位等；
     # 不改变任何下单参数。
@@ -5400,12 +5719,16 @@ def _mc_min_position_topup_scan_v31(
     max_open_positions: int | None = None,
     cap_guard_mode: str = "off",
 ) -> None:
-    """MC regime 阶梯补仓（只针对老仓）：
+    """MC regime 同向补仓（只针对老仓）—— **规则 v3.1**：
 
     • 每轮扫描本 runner 名下的 bot-owned 老仓（按 pair 聚合净持仓）。
-    • 仅当 regime == STRONG_MOMENTUM 且 MC 方向概率与持仓方向一致时触发。
-    • 每轮只升一级（最小仓位 × 1/2/4/8），目标 = regime 目标档（STRONG=max），
-      上限 = 名义最大仓位；绝不一次倒满、绝不超最大仓位。
+    • 仅当 regime == STRONG_MOMENTUM 且 MC 方向概率与持仓方向一致时触发；
+      方向相反（反向持仓）→ 跳过。
+    • v3.1 增量：每轮固定 +1（MIN_LOT），单次增量不超过**首仓的 50%**
+      （首仓 50% 不足一个最小手时以"至少 +1"为准）；总量不超过名义手数
+      ``_EFFECTIVE_LOTS``。首仓基准 = 该对首次入场写入的 ``first_entry_units``，
+      读取不到 → 回退 ``LIVE_LOT_SIZE``。
+    • **与旧阶梯 (1,2,4,8) 互斥**：启用即 v3.1，旧阶梯不再被调用（仅保留函数）。
     • 受控绕过新开仓的幂等保护（ALREADY_HELD）——这是唯一被允许追加同向单的入口。
     • 关闭 MIN_LOT_STRONG_ENABLED 时整条规则休眠。
 
@@ -5426,6 +5749,8 @@ def _mc_min_position_topup_scan_v31(
 
     if not _MC_MIN_POS_ENABLED:
         return
+    # T4: 启用即采用补仓规则 v3.1；旧阶梯 (1,2,4,8) 自动跳过（log 标注模式）。
+    print("  [MC-TOPUP] rule=v31 (ladder 1/2/4/8 disabled)")
     try:
         open_trades = _all_open_trades_snapshot()
     except Exception as exc:
@@ -5447,7 +5772,10 @@ def _mc_min_position_topup_scan_v31(
     for t in _strategy_exposure(open_trades)[2]:
         instr = str(t.get("instrument") or "")
         cu = float(t.get("currentUnits", 0) or 0)
-        rec = agg.setdefault(instr, {"net": 0.0, "sl": None, "tp": None, "raw_tag": ""})
+        rec = agg.setdefault(
+            instr,
+            {"net": 0.0, "sl": None, "tp": None, "raw_tag": "", "first_entry_units": None},
+        )
         rec["net"] += cu
         _sl_p = (t.get("stopLossOrder") or {}).get("price")
         _tp_p = (t.get("takeProfitOrder") or {}).get("price")
@@ -5455,10 +5783,22 @@ def _mc_min_position_topup_scan_v31(
             rec["sl"] = _sl_p
         if _tp_p is not None:
             rec["tp"] = _tp_p
+        _ce = t.get("clientExtensions") or {}
         if not rec["raw_tag"]:
-            _tag = str((t.get("clientExtensions") or {}).get("tag") or "")
+            _tag = str(_ce.get("tag") or "")
             if _tag:
                 rec["raw_tag"] = _extract_raw_tag(_tag)
+        # T4 Step 1 读取端：优先取 comment 里开仓时写入的 `feu=<n>`；无则留 None，
+        # 由下方按 LIVE_LOT_SIZE 回退。
+        if rec.get("first_entry_units") is None:
+            _feu_raw = parse_strategy_comment(str(_ce.get("comment") or "")).get("feu")
+            if _feu_raw is not None:
+                try:
+                    _feu_i = int(float(_feu_raw))
+                    if _feu_i > 0:
+                        rec["first_entry_units"] = _feu_i
+                except (TypeError, ValueError):
+                    pass
 
     if not agg:
         return
@@ -5487,16 +5827,42 @@ def _mc_min_position_topup_scan_v31(
             else probs["p_down"] >= probs["p_up"]
         )
         if not aligned:
-            print(f"  [MC-TOPUP] {instr}: STRONG 但 MC 方向与持仓({side})不符 → 不动")
+            print(
+                f"  [POSITION] Opposite direction exists — SKIP "
+                f"({instr}: 持仓={side}, MC 方向与持仓不符 → 不动)"
+            )
             continue
 
-        target = _regime_tier_units(regime, _MC_MIN_LOT, _EFFECTIVE_LOTS)
-        next_lvl = _next_ladder_units(int(cur), _MC_MIN_LOT, target)
-        if next_lvl is None:
+        # ---- T4 Step 2: 补仓规则 v3.1（与旧阶梯 1/2/4/8 互斥）-------------
+        # 每轮固定 +1（MIN_LOT）；单次增量不超过首仓的 50%（首仓 50% 不足一个
+        # 最小手时以"至少 +1"为准）；总量不超过名义手数 _EFFECTIVE_LOTS。
+        # 首仓基准 = 该对首次入场写入的 first_entry_units；缺失 → 回退 LIVE_LOT_SIZE。
+        _feu = rec.get("first_entry_units")
+        if _feu is None:
+            _feu = _first_entry_units_fallback()
+            print(
+                f"  [POSITION] first_entry_units missing → "
+                f"fallback to LIVE_LOT_SIZE={_feu}"
+            )
+        _feu = int(_feu)
+        _cap_units = float(_feu) * 0.5            # 首仓 50% 上限
+        _add = max(1, int(_MC_MIN_LOT))           # 每次至少 +1
+        if _cap_units >= 1 and _add > _cap_units:
+            _add = int(_cap_units)                # 不超过首仓 50%
+        next_lvl = int(cur) + _add
+        add_units = _add
+
+        if next_lvl > int(_EFFECTIVE_LOTS):
+            print(
+                f"  [POSITION] At MAX_POSITIONS — cannot increment "
+                f"({instr}: {int(cur)}+{_add} > max={int(_EFFECTIVE_LOTS)})"
+            )
             continue
-        add_units = int(next_lvl - int(cur))
-        if add_units <= 0:
-            continue
+
+        print(
+            f"  [POSITION] Same-direction exists → +1 unit added "
+            f"(first={_feu}, cap={_cap_units})"
+        )
 
         sl = rec.get("sl")
         tp = rec.get("tp")
@@ -5562,7 +5928,7 @@ def _mc_min_position_topup_scan_v31(
         print(
             f"  [MC-TOPUP] {'DRY ' if dry_run else ''}{side} {instr}: "
             f"STRONG_MOMENTUM + 方向一致 | {int(cur)}→{next_lvl} 手 (+{add_units}) "
-            f"| target={target} cap={_EFFECTIVE_LOTS}"
+            f"| rule=v31 first={_feu} cap={_EFFECTIVE_LOTS}"
         )
         if dry_run:
             continue
@@ -6977,6 +7343,7 @@ def run_cycle(dry_run: bool = None):
         max_entries=_args.max_entries,
         open_net=_open_net,
         held=_held,
+        global_scores=_global_scores,
     )
 
     # --- Step 3a: read-only Router shadow (评分前端 vs 篮子执行器) --------------

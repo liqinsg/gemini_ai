@@ -574,21 +574,26 @@ class TestNettingMerge(_Base):
         self.assertEqual(guards[0]["runtime_net"], guards[1]["runtime_net"])
         self.assertEqual(guards[1]["runtime_count"], 2)
 
-    def test_ladder_escalation_not_bounded_under_netting(self):
-        """item 1c: with caps NOT already reached, every rung is allowed."""
+    def test_v31_increment_not_bounded_under_netting(self):
+        """item 1c: with caps NOT already reached, every +1 rung is allowed.
+
+        Rule v3.1: each scan adds a FIXED +1 (MIN_LOT), so three scans take the
+        position 1 -> 2 -> 3 -> 4. Sign-based net/count never move on a merged
+        fill, so the cap guard never blocks (nothing is already at a cap).
+        """
         broker = _Broker([_trade(1, "EUR_JPY", 1)], fill_mode="merge")
         orders = []
         guards = []
-        for _scan in range(3):  # 1 -> 2 -> 4 ; third scan is already at target
+        for _scan in range(3):  # 1 -> 2 -> 3 -> 4 ; each scan +1 (MIN_LOT)
             core, rec, _, _ = self._drive(
                 None, broker=broker, mode="enforce",
                 cross_net_cap=2, max_open_positions=8,
             )
             orders += core.orders
             guards += rec.records("MC_TOPUP_CAP_GUARD")
-        # 1->2 then 2->4; at the STRONG target (4) the third scan does nothing.
-        self.assertEqual([o["units"] for o in orders], [1, 2])
-        self.assertEqual([o["action"] for o in orders], ["BUY", "BUY"])
+        # v3.1: fixed +1 per scan (1->2, 2->3, 3->4); no doubling, no cap hit.
+        self.assertEqual([o["units"] for o in orders], [1, 1, 1])
+        self.assertEqual([o["action"] for o in orders], ["BUY", "BUY", "BUY"])
         # No rung was ever blocked, and the runtime count never grew (merged).
         self.assertTrue(guards)
         self.assertTrue(all(not g["would_block"] for g in guards))

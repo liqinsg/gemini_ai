@@ -87,6 +87,25 @@ STRATEGY_GROUPS = {
     },
 }
 
+# ── STRENGTH universe — 权威定义（单一真源） ──
+# runner_v3 从本字段派生各策略组的 instruments；custom_strategy_v3 通过
+# `from config import STRENGTH_PAIRS` 复用（config.py 已改为 re-export 本字段）。
+# config_bot_v3.py 中的同名列表为历史参考（legacy），非当前主源，勿再修改。
+STRENGTH_PAIRS = [
+    "EUR_USD",
+    "GBP_USD",
+    "AUD_USD",
+    "USD_JPY",
+    "USD_CHF",
+    "EUR_GBP",
+    "EUR_JPY",
+    "EUR_AUD",
+    "GBP_JPY",
+    "GBP_AUD",
+    "AUD_JPY",
+    "NZD_USD",
+]
+
 # ── Early Exit ──
 EARLY_EXIT_MIN_HOLD_MINUTES = 180
 EARLY_EXIT_OVERRIDE_MIN_HOLD_MINUTES = 10080
@@ -107,6 +126,16 @@ DOMINANCE_RATIO_THRESHOLD = 1.3
 DOMINANCE_OVERRIDE_ENABLED = True
 DOMINANCE_OVERRIDE_THRESHOLD = 1.8
 CROSS_MAX_NET_PER_CCY = 2
+
+# ── 篮子择单增强打分（T2, 2026-11-30） ──
+# adjusted_score = WEIGHT_DOMINANCE×norm_dom
+#                + WEIGHT_CONSISTENCY×pair_consistency
+#                + WEIGHT_PURITY×dir_purity
+# STRENGTH28 不可用 → 回退 adjusted_score = norm_dom（另两项权重归零，见 REVIEW §8 Q4）。
+PAIR_SELECTION_ENABLED = True
+WEIGHT_DOMINANCE = 0.50
+WEIGHT_CONSISTENCY = 0.30
+WEIGHT_PURITY = 0.20
 
 # ── Shared Resources ──
 D_STRATEGY_GROUPS = STRATEGY_GROUPS
@@ -134,6 +163,7 @@ _GLOBAL_CONSTANT_KEYS: tuple[str, ...] = (
     "DEBUG_MODE", "NO_COOLDOWN", "DEMO_LOT_SIZE", "LIVE_LOT_SIZE",
     "USE_MACD", "MACD_TF_PARAMS",
     "STRATEGY_GROUPS", "D_STRATEGY_GROUPS", "EXCLUDE_CURRENCIES_GLOBAL",
+    "STRENGTH_PAIRS",
     "ENABLE_ATR_MINIMUM_FILTER", "ATR_MIN_PIPS", "ATR_MIN_RELATIVE_PCT",
     "ENABLE_MIN_RR_GATE", "MIN_RR",
     "EARLY_EXIT_MIN_HOLD_MINUTES", "EARLY_EXIT_OVERRIDE_MIN_HOLD_MINUTES",
@@ -145,6 +175,8 @@ _GLOBAL_CONSTANT_KEYS: tuple[str, ...] = (
     "DOMINANCE_RATIO_ENABLED", "DOMINANCE_RATIO_THRESHOLD",
     "DOMINANCE_OVERRIDE_ENABLED", "DOMINANCE_OVERRIDE_THRESHOLD",
     "CROSS_MAX_NET_PER_CCY",
+    "PAIR_SELECTION_ENABLED",
+    "WEIGHT_DOMINANCE", "WEIGHT_CONSISTENCY", "WEIGHT_PURITY",
 )
 
 # ==========================================

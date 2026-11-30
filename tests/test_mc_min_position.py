@@ -2,8 +2,10 @@
 
 新规则（run.env 软开关 MIN_LOT_STRONG_ENABLED，无条件生效）：
   1. 新开仓按 regime 分档作基：CONSOLIDATION=最小仓位 / NEUTRAL=最小×2 / STRONG=最大。
-  2. 老仓逐轮扫描：regime=STRONG_MOMENTUM 且 MC 方向与持仓一致时补齐，每轮只升一级
-     （最小仓位 × 1/2/4/8），目标=regime 档，上限=名义最大仓位，绝不一次倒满。
+  2. 老仓逐轮扫描：regime=STRONG_MOMENTUM 且 MC 方向与持仓一致时补齐。
+     **补仓规则 v3.1**（2026-11-30 T4）：每轮固定 +1（MIN_LOT），单次增量不超过
+     首仓的 50%；首仓基准 = 首次入场写入的 first_entry_units，缺失 → 回退
+     LIVE_LOT_SIZE；总量不超过名义手数。旧阶梯 (1,2,4,8) 与 v3.1 互斥、自动跳过。
 
 Run:
     python -m unittest -v tests.test_mc_min_position
@@ -26,12 +28,15 @@ import scheduled_runner_v3 as runner
 ROOT_TAG = "GEMINIAIBOT_V3::"
 
 
-def _trade(tid, instr, units, sl="1.00000", tp="2.00000", tag=None):
+def _trade(tid, instr, units, sl="1.00000", tp="2.00000", tag=None, comment=None):
+    ce = {"tag": tag or f"{ROOT_TAG}JPY-STRENGTH_{instr}_BUY_20261120"}
+    if comment is not None:
+        ce["comment"] = comment
     return {
         "id": str(tid),
         "instrument": instr,
         "currentUnits": str(units),
-        "clientExtensions": {"tag": tag or f"{ROOT_TAG}JPY-STRENGTH_{instr}_BUY_20261120"},
+        "clientExtensions": ce,
         "stopLossOrder": {"price": sl},
         "takeProfitOrder": {"price": tp},
     }
@@ -122,16 +127,34 @@ class TestTopupScan(unittest.TestCase):
         core, out = self._drive([_trade(1, "EUR_JPY", 1)], "STRONG_MOMENTUM", 0.7, 0.3)
         self.assertEqual(len(core.orders), 1)
         self.assertEqual(core.orders[0]["action"], "BUY")
-        self.assertEqual(core.orders[0]["units"], 1)  # 1 → 2
+        self.assertEqual(core.orders[0]["units"], 1)  # v3.1: 每轮固定 +1 → 1 → 2
         self.assertIn("MC-TOPUP", out)
 
-    def test_step_from_two_to_four(self):
-        core, _ = self._drive([_trade(1, "EUR_JPY", 2)], "STRONG_MOMENTUM", 0.7, 0.3)
-        self.assertEqual(core.orders[0]["units"], 2)  # 2 → 4
+    def test_v31_adds_one_unit_from_two(self):
+        # v3.1：不再走旧阶梯 2→4，而是每轮固定 +1 → 2 → 3。
+        core, out = self._drive([_trade(1, "EUR_JPY", 2)], "STRONG_MOMENTUM", 0.7, 0.3)
+        self.assertEqual(core.orders[0]["units"], 1)  # +1 unit
+        self.assertIn("[POSITION] Same-direction exists", out)
 
-    def test_already_at_cap_no_action(self):
-        core, _ = self._drive([_trade(1, "EUR_JPY", 4)], "STRONG_MOMENTUM", 0.7, 0.3)
+    def test_v31_uses_first_entry_units_from_comment(self):
+        # comment 里的 feu=10 = 首仓基准 → cap=5.0，仍每次 +1。
+        t = _trade(1, "EUR_JPY", 1, comment="feu=10|v3|entry=1.0|SL=0.9|TP=2.0")
+        core, out = self._drive([t], "STRONG_MOMENTUM", 0.7, 0.3)
+        self.assertEqual(core.orders[0]["units"], 1)
+        self.assertIn("first=10, cap=5.0", out)
+        self.assertNotIn("fallback to LIVE_LOT_SIZE", out)
+
+    def test_v31_missing_first_entry_falls_back(self):
+        # 无 comment → 读不到历史 → 回退 LIVE_LOT_SIZE，不报错，仍可 +1。
+        core, out = self._drive([_trade(1, "EUR_JPY", 1)], "STRONG_MOMENTUM", 0.7, 0.3)
+        self.assertEqual(core.orders[0]["units"], 1)
+        self.assertIn("fallback to LIVE_LOT_SIZE=", out)
+
+    def test_v31_at_nominal_cap_no_increment(self):
+        # 已达名义手数（max_lots=4）→ 明确日志提示不追加，不下单。
+        core, out = self._drive([_trade(1, "EUR_JPY", 4)], "STRONG_MOMENTUM", 0.7, 0.3)
         self.assertEqual(core.orders, [])
+        self.assertIn("At MAX_POSITIONS — cannot increment", out)
 
     def test_direction_mismatch_no_action(self):
         core, out = self._drive([_trade(1, "EUR_JPY", 1)], "STRONG_MOMENTUM", 0.3, 0.7)

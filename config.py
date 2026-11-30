@@ -126,20 +126,9 @@ EXPIRE_AFTER = 1440  # minutes (1 day)
 MIN_QUALIFYING_PAIRS = 3  # or 2-3
 # Candidate currencies / pairs universe
 CURRENCIES = ["USD", "EUR", "GBP", "AUD", "JPY", "CHF"]
-STRENGTH_PAIRS = [
-    "EUR_USD",
-    "GBP_USD",
-    "AUD_USD",
-    "USD_JPY",
-    "USD_CHF",
-    "EUR_GBP",
-    "EUR_JPY",
-    "EUR_AUD",
-    "GBP_JPY",
-    "GBP_AUD",
-    "AUD_JPY",
-    "NZD_USD",
-]
+# STRENGTH_PAIRS 单一真源 = config_bot.py（2026-11-30 T0 迁移）；此处 re-export，
+# 保持既有 `from config import STRENGTH_PAIRS` 调用点不变，勿在本文件重复定义。
+from config_bot import STRENGTH_PAIRS  # noqa: F401  (re-export)
 STRENGTH_TIMEFRAMES = {"H1": 1, "H4": 3, "H8": 6}
 STRENGTH_FAST_LOOKBACK = 5  # bars
 STRENGTH_SLOW_LOOKBACK = 20  # bars
