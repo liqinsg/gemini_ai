@@ -196,3 +196,45 @@
 
 ## 10. 复核结论
 审核提出的 **P1–P8、R1–R7 全部收敛**，Q1–Q6 全部拍板，无剩余阻断项。本文件即本项目的开发依据，可据此按 T0→T5 逐步实现。
+
+---
+
+## 11. 补仓限速改造（2026-12-01 · T4 规则升级：v3.1「+1」→ 网格跳格 + 最小持仓门槛）
+
+> 冻结后修订（Owner 驱动）。对应文件：`scheduled_runner_v3.py`、`config_bot.py`、`run.env`。
+
+### 11.1 背景
+v3.1「每轮固定 +1」在运行周期较短时会**逐轮迅速堆满**（首次入 1 手 → 每轮 +1 → 很快到满格），与期望的"少量、渐进、受节奏约束"相悖。Owner 决定改为**网格跳格**并加**最小持仓门槛**。
+
+### 11.2 最终规则（实现为准）
+| 项 | 规则 |
+|---|---|
+| **最小持仓门槛** | 该 pair **最早 `openTime`** 起算年龄 `< MIN_POSITION_HOLD_MIN`（默认 **120min**）→ **不加仓**；`openTime` 缺失亦不加（**fail-safe**）。 |
+| **补仓冷却门槛** | 距该 pair **上次补仓**（持仓 comment 里 `tu=<epoch>`）不足 `MC_TOPUP_COOLDOWN_MIN`（默认 **120min**）→ **不加仓**。补仓下单时写入 `tu=<epoch>`（路线 A：以服务器为准；OANDA 逐单分离**不并单**，故 comment 持久可读）。 |
+| **网格跳格** | 格子 = `_EFFECTIVE_LOTS × MC_TOPUP_SPLIT_RATIOS` **四舍五入取整（half-up）**、去重升序、封顶 `_EFFECTIVE_LOTS`；从当前手数跳到**下一个更高的格子**（不再每轮 +1）；**已在满格 → 不加**。 |
+| **默认比例** | `0.125 / 0.25 / 0.5 / 1.0`（相对名义手数）→ `_EFFECTIVE_LOTS=10` 得 `(1,3,5,10)`；`=8` 得 `(1,2,4,8)`（与旧阶梯一致）。 |
+| **first_entry_units** | 仅用于日志（缺失 → 回退 `LIVE_LOT_SIZE`）；**v3.1「单次 ≤ 首仓 50%」上限随 +1 规则一并移除**。 |
+| **互斥** | 启用即网格，旧阶梯 `_MC_LOT_LADDER_MULT=(1,2,4,8)` 自动跳过（仅保留函数）。 |
+
+### 11.3 新增配置键（run.env 可手改，非 hard code）
+- `MIN_POSITION_HOLD_MIN=120`（分钟；≤0 = 关闭门槛）
+- `MC_TOPUP_COOLDOWN_MIN=120`（分钟；距上次补仓未满则不加仓；≤0 = 关闭）
+- `MC_TOPUP_SPLIT_RATIOS=0.125,0.25,0.5,1.0`（逗号/分号分隔，相对 `_EFFECTIVE_LOTS`）
+- 三者均已登记 `config_bot._GLOBAL_CONSTANT_KEYS`，并进 runner 的 run.env 白名单。
+- 解析优先级：**run.env > config_bot.py > 内置默认**。
+
+### 11.4 关键日志
+- 入口：`[MC-TOPUP] rule=grid (ladder 1/2/4/8 disabled) | grid=[...] max=N hold≥120min cooldown≥120min`
+- 跳格：`[POSITION] Same-direction exists → grid jump +X (a→b | grid=[...] first=N)`
+- 持仓门槛：`[POSITION] Hold-time gate — SKIP (... 持仓 Tmin < MIN_POSITION_HOLD_MIN=120min → 不加仓)`
+- 冷却门槛：`[POSITION] Cooldown gate — SKIP (... 距上次补仓 Tmin < MC_TOPUP_COOLDOWN_MIN=120min → 不加仓)`
+- 满格：`[POSITION] At MAX grid — cannot increment (...)`
+
+### 11.5 验收
+- `pytest tests/test_mc_min_position.py tests/test_stage2b_topup_cap_guard.py -q` → **69 passed**。
+- `pytest tests/test_stage1_topup_cap_order.py -q` → **7 passed**。
+
+### 11.6 已定 / 说明
+- **路线 A 已采纳**（Owner 定）：以**服务器为准**。OANDA 开仓在下单层面**不并单**（trades 端点逐单分离；只有 positions 端点才合并），故补仓单的 `tu=` comment 持久可读。读取端与现有 `feu=` 同一机制（`trades.OpenTrades` → 逐单 comment）。
+- 两个门槛同时生效：持仓门槛管"首仓够不够老"（等效于首次补仓的最短等待），冷却门槛管"两次补仓之间的节奏"。任一未满 → 不加仓。
+

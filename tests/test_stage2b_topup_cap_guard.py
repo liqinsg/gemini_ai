@@ -46,9 +46,14 @@ ROOT_TAG = "GEMINIAIBOT_V3::"
 # A tag_prefix that exists in config_bot_v3.STRATEGY_GROUPS, so the trade is
 # "bot-owned AND matches a strategy group" (i.e. an eligible candidate).
 STRAT_TAG = f"{ROOT_TAG}JPY-STRENGTH"
+# 远早于 now → 默认通过最小持仓门槛（本文件聚焦 cap guard，门槛在 _drive 里置 0）。
+_OLD_OPEN = "2026-01-01T00:00:00.000000Z"
 
 
-def _trade(tid, instr, units, sl="1.00000", tp="2.00000", tag=None, top_level_tag=None):
+def _trade(
+    tid, instr, units, sl="1.00000", tp="2.00000", tag=None, top_level_tag=None,
+    open_time=_OLD_OPEN,
+):
     t = {
         "id": str(tid),
         "instrument": instr,
@@ -59,6 +64,8 @@ def _trade(tid, instr, units, sl="1.00000", tp="2.00000", tag=None, top_level_ta
     }
     if top_level_tag is not None:
         t["tag"] = top_level_tag
+    if open_time is not None:
+        t["openTime"] = open_time
     return t
 
 
@@ -232,6 +239,11 @@ class _Base(unittest.TestCase):
             patch.object(runner, "_MC_MIN_POS_ENABLED", True),
             patch.object(runner, "_MC_MIN_LOT", min_lot),
             patch.object(runner, "_EFFECTIVE_LOTS", max_lots, create=True),
+            patch.object(runner, "_MC_MIN_HOLD_MIN", 0),
+            patch.object(runner, "_MC_TOPUP_COOLDOWN_MIN", 0),
+            patch.object(
+                runner, "_MC_TOPUP_SPLIT_RATIOS", (0.125, 0.25, 0.5, 1.0)
+            ),
             patch.object(runner, "_trading_core", core),
             patch.object(runner, "_all_open_trades_snapshot", snap_mock),
             patch.object(runner, "_get_mc_item", lambda pair: {"regime": regime}),
@@ -574,26 +586,27 @@ class TestNettingMerge(_Base):
         self.assertEqual(guards[0]["runtime_net"], guards[1]["runtime_net"])
         self.assertEqual(guards[1]["runtime_count"], 2)
 
-    def test_v31_increment_not_bounded_under_netting(self):
-        """item 1c: with caps NOT already reached, every +1 rung is allowed.
+    def test_grid_jump_not_bounded_under_netting(self):
+        """item 1c: with caps NOT already reached, every grid jump is allowed.
 
-        Rule v3.1: each scan adds a FIXED +1 (MIN_LOT), so three scans take the
-        position 1 -> 2 -> 3 -> 4. Sign-based net/count never move on a merged
-        fill, so the cap guard never blocks (nothing is already at a cap).
+        Grid rule (max_lots=4 → grid (1,2,4)): each scan jumps to the next
+        higher cell, so the position goes 1 -> 2 -> 4; the third scan is already
+        at the top cell and submits nothing. Sign-based net/count never move on a
+        merged fill, so the cap guard never blocks (nothing is already at a cap).
         """
         broker = _Broker([_trade(1, "EUR_JPY", 1)], fill_mode="merge")
         orders = []
         guards = []
-        for _scan in range(3):  # 1 -> 2 -> 3 -> 4 ; each scan +1 (MIN_LOT)
+        for _scan in range(3):  # grid (1,2,4): 1 -> 2 -> 4 -> (top)
             core, rec, _, _ = self._drive(
                 None, broker=broker, mode="enforce",
                 cross_net_cap=2, max_open_positions=8,
             )
             orders += core.orders
             guards += rec.records("MC_TOPUP_CAP_GUARD")
-        # v3.1: fixed +1 per scan (1->2, 2->3, 3->4); no doubling, no cap hit.
-        self.assertEqual([o["units"] for o in orders], [1, 1, 1])
-        self.assertEqual([o["action"] for o in orders], ["BUY", "BUY", "BUY"])
+        # grid jumps: 1->2 (+1), 2->4 (+2); already at 4 → no order.
+        self.assertEqual([o["units"] for o in orders], [1, 2])
+        self.assertEqual([o["action"] for o in orders], ["BUY", "BUY"])
         # No rung was ever blocked, and the runtime count never grew (merged).
         self.assertTrue(guards)
         self.assertTrue(all(not g["would_block"] for g in guards))

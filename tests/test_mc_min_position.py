@@ -3,9 +3,13 @@
 新规则（run.env 软开关 MIN_LOT_STRONG_ENABLED，无条件生效）：
   1. 新开仓按 regime 分档作基：CONSOLIDATION=最小仓位 / NEUTRAL=最小×2 / STRONG=最大。
   2. 老仓逐轮扫描：regime=STRONG_MOMENTUM 且 MC 方向与持仓一致时补齐。
-     **补仓规则 v3.1**（2026-11-30 T4）：每轮固定 +1（MIN_LOT），单次增量不超过
-     首仓的 50%；首仓基准 = 首次入场写入的 first_entry_units，缺失 → 回退
-     LIVE_LOT_SIZE；总量不超过名义手数。旧阶梯 (1,2,4,8) 与 v3.1 互斥、自动跳过。
+     **补仓规则 = 网格跳格 + 最小持仓门槛**（2026-12-01）：
+       • 网格 = `_EFFECTIVE_LOTS × MC_TOPUP_SPLIT_RATIOS` 四舍五入取整、升序去重；
+         默认比例 (0.125,0.25,0.5,1.0) → lots=10 得格子 (1,3,5,10)。
+       • 从当前手数跳到**下一个更高的格子**（不再每轮固定 +1）；满格不加。
+       • 该 pair 最早开仓起未满 MIN_POSITION_HOLD_MIN（默认 120min）→ 不加仓。
+     first_entry_units 仅用于日志（缺失 → 回退 LIVE_LOT_SIZE）。
+     旧阶梯 (1,2,4,8) 与网格规则互斥、自动跳过（仅保留函数）。
 
 Run:
     python -m unittest -v tests.test_mc_min_position
@@ -15,6 +19,7 @@ import os
 import sys
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime, timezone, timedelta
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -26,13 +31,17 @@ if PROJECT_ROOT not in sys.path:
 import scheduled_runner_v3 as runner
 
 ROOT_TAG = "GEMINIAIBOT_V3::"
+_OLD_OPEN = "2026-01-01T00:00:00.000000Z"  # 远早于 now → 默认通过最小持仓门槛
 
 
-def _trade(tid, instr, units, sl="1.00000", tp="2.00000", tag=None, comment=None):
+def _trade(
+    tid, instr, units, sl="1.00000", tp="2.00000", tag=None, comment=None,
+    open_time=_OLD_OPEN,
+):
     ce = {"tag": tag or f"{ROOT_TAG}JPY-STRENGTH_{instr}_BUY_20261120"}
     if comment is not None:
         ce["comment"] = comment
-    return {
+    t = {
         "id": str(tid),
         "instrument": instr,
         "currentUnits": str(units),
@@ -40,6 +49,9 @@ def _trade(tid, instr, units, sl="1.00000", tp="2.00000", tag=None, comment=None
         "stopLossOrder": {"price": sl},
         "takeProfitOrder": {"price": tp},
     }
+    if open_time is not None:
+        t["openTime"] = open_time
+    return t
 
 
 class _FakeCore:
@@ -99,14 +111,49 @@ class TestLadderStep(unittest.TestCase):
         self.assertEqual(runner._next_ladder_units(2000, 1000, 8000), 4000)
 
 
+class TestGridHelper(unittest.TestCase):
+    _R = (0.125, 0.25, 0.5, 1.0)
+
+    def test_grid_for_lots_10(self):
+        # 用户口径：1/2 lot=5, 1/4 lot=2.5→3（四舍五入）→ (1,3,5,10)
+        self.assertEqual(runner._topup_grid_levels(10, self._R), [1, 3, 5, 10])
+
+    def test_grid_for_lots_8_matches_legacy_ladder(self):
+        self.assertEqual(runner._topup_grid_levels(8, self._R), [1, 2, 4, 8])
+
+    def test_grid_for_lots_4(self):
+        self.assertEqual(runner._topup_grid_levels(4, self._R), [1, 2, 4])
+
+    def test_grid_for_lots_1(self):
+        self.assertEqual(runner._topup_grid_levels(1, self._R), [1])
+
+    def test_grid_dedupes_and_ascends(self):
+        # 比例重复/乱序 → 去重升序
+        self.assertEqual(runner._topup_grid_levels(10, (1.0, 0.5, 0.5, 0.25)), [3, 5, 10])
+
+    def test_next_grid_units(self):
+        self.assertEqual(runner._next_grid_units(1, 10, self._R), 3)
+        self.assertEqual(runner._next_grid_units(3, 10, self._R), 5)
+        self.assertEqual(runner._next_grid_units(5, 10, self._R), 10)
+        self.assertIsNone(runner._next_grid_units(10, 10, self._R))
+
+    def test_next_grid_units_off_grid_current(self):
+        # cur 不在格子（如 4）→ 下一个更高格 5
+        self.assertEqual(runner._next_grid_units(4, 10, self._R), 5)
+
+
 class TestTopupScan(unittest.TestCase):
     def _drive(self, trades, regime, p_up, p_down, *, enabled=True, min_lot=1,
-               max_lots=4, dry_run=False):
+               max_lots=10, dry_run=False, min_hold=0, cooldown=120,
+               ratios=(0.125, 0.25, 0.5, 1.0)):
         core = _FakeCore()
         patches = [
             patch.object(runner, "_MC_MIN_POS_ENABLED", enabled),
             patch.object(runner, "_MC_MIN_LOT", min_lot),
             patch.object(runner, "_EFFECTIVE_LOTS", max_lots, create=True),
+            patch.object(runner, "_MC_MIN_HOLD_MIN", min_hold, create=True),
+            patch.object(runner, "_MC_TOPUP_COOLDOWN_MIN", cooldown, create=True),
+            patch.object(runner, "_MC_TOPUP_SPLIT_RATIOS", ratios, create=True),
             patch.object(runner, "_trading_core", core),
             patch.object(runner, "_all_open_trades_snapshot", lambda: list(trades)),
             patch.object(runner, "_get_mc_item", lambda pair: {"regime": regime}),
@@ -123,38 +170,109 @@ class TestTopupScan(unittest.TestCase):
             runner._mc_min_position_topup_scan_v31(dry_run)
         return core, buf.getvalue()
 
-    def test_strong_aligned_adds_one_level(self):
+    def test_grid_jump_from_one(self):
+        # grid (1,3,5,10)：1 → 下一格 3 → +2
         core, out = self._drive([_trade(1, "EUR_JPY", 1)], "STRONG_MOMENTUM", 0.7, 0.3)
         self.assertEqual(len(core.orders), 1)
         self.assertEqual(core.orders[0]["action"], "BUY")
-        self.assertEqual(core.orders[0]["units"], 1)  # v3.1: 每轮固定 +1 → 1 → 2
-        self.assertIn("MC-TOPUP", out)
+        self.assertEqual(core.orders[0]["units"], 2)
+        self.assertIn("[POSITION] Same-direction exists → grid jump +2", out)
+        self.assertIn("grid=[1, 3, 5, 10]", out)
 
-    def test_v31_adds_one_unit_from_two(self):
-        # v3.1：不再走旧阶梯 2→4，而是每轮固定 +1 → 2 → 3。
-        core, out = self._drive([_trade(1, "EUR_JPY", 2)], "STRONG_MOMENTUM", 0.7, 0.3)
-        self.assertEqual(core.orders[0]["units"], 1)  # +1 unit
-        self.assertIn("[POSITION] Same-direction exists", out)
+    def test_grid_jump_from_three(self):
+        # 3 → 下一格 5 → +2
+        core, out = self._drive([_trade(1, "EUR_JPY", 3)], "STRONG_MOMENTUM", 0.7, 0.3)
+        self.assertEqual(core.orders[0]["units"], 2)
+        self.assertIn("3→5 手 (+2)", out)
 
-    def test_v31_uses_first_entry_units_from_comment(self):
-        # comment 里的 feu=10 = 首仓基准 → cap=5.0，仍每次 +1。
+    def test_grid_jump_from_five(self):
+        # 5 → 下一格 10 → +5
+        core, out = self._drive([_trade(1, "EUR_JPY", 5)], "STRONG_MOMENTUM", 0.7, 0.3)
+        self.assertEqual(core.orders[0]["units"], 5)
+        self.assertIn("5→10 手 (+5)", out)
+
+    def test_grid_off_ladder_current_next_cell(self):
+        # cur=4 不在格子 → 下一更高格 5 → +1
+        core, _ = self._drive([_trade(1, "EUR_JPY", 4)], "STRONG_MOMENTUM", 0.7, 0.3)
+        self.assertEqual(core.orders[0]["units"], 1)
+
+    def test_at_max_grid_no_increment(self):
+        # 已在满格（10）→ 不下单并明确日志。
+        core, out = self._drive([_trade(1, "EUR_JPY", 10)], "STRONG_MOMENTUM", 0.7, 0.3)
+        self.assertEqual(core.orders, [])
+        self.assertIn("At MAX grid — cannot increment", out)
+
+    def test_uses_first_entry_units_from_comment(self):
+        # comment 里的 feu=10 = 首仓基准（仅日志）。
         t = _trade(1, "EUR_JPY", 1, comment="feu=10|v3|entry=1.0|SL=0.9|TP=2.0")
         core, out = self._drive([t], "STRONG_MOMENTUM", 0.7, 0.3)
-        self.assertEqual(core.orders[0]["units"], 1)
-        self.assertIn("first=10, cap=5.0", out)
+        self.assertEqual(core.orders[0]["units"], 2)
+        self.assertIn("first=10", out)
         self.assertNotIn("fallback to LIVE_LOT_SIZE", out)
 
-    def test_v31_missing_first_entry_falls_back(self):
-        # 无 comment → 读不到历史 → 回退 LIVE_LOT_SIZE，不报错，仍可 +1。
+    def test_missing_first_entry_falls_back(self):
+        # 无 comment → 读不到历史 → 回退 LIVE_LOT_SIZE，不报错。
         core, out = self._drive([_trade(1, "EUR_JPY", 1)], "STRONG_MOMENTUM", 0.7, 0.3)
-        self.assertEqual(core.orders[0]["units"], 1)
+        self.assertEqual(core.orders[0]["units"], 2)
         self.assertIn("fallback to LIVE_LOT_SIZE=", out)
 
-    def test_v31_at_nominal_cap_no_increment(self):
-        # 已达名义手数（max_lots=4）→ 明确日志提示不追加，不下单。
-        core, out = self._drive([_trade(1, "EUR_JPY", 4)], "STRONG_MOMENTUM", 0.7, 0.3)
+    def test_hold_gate_skips_recent(self):
+        # 持仓 10min < 门槛 120min → 不加仓。
+        recent = (
+            datetime.now(timezone.utc) - timedelta(minutes=10)
+        ).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
+        core, out = self._drive(
+            [_trade(1, "EUR_JPY", 1, open_time=recent)],
+            "STRONG_MOMENTUM", 0.7, 0.3, min_hold=120,
+        )
         self.assertEqual(core.orders, [])
-        self.assertIn("At MAX_POSITIONS — cannot increment", out)
+        self.assertIn("Hold-time gate — SKIP", out)
+
+    def test_hold_gate_passes_when_old(self):
+        core, out = self._drive(
+            [_trade(1, "EUR_JPY", 1)], "STRONG_MOMENTUM", 0.7, 0.3, min_hold=120
+        )
+        self.assertEqual(core.orders[0]["units"], 2)
+        self.assertNotIn("Hold-time gate — SKIP", out)
+
+    def test_hold_gate_missing_open_time_skips(self):
+        # openTime 缺失 + 门槛开启 → fail-safe 不加仓。
+        t = _trade(1, "EUR_JPY", 1, open_time=None)
+        core, out = self._drive([t], "STRONG_MOMENTUM", 0.7, 0.3, min_hold=120)
+        self.assertEqual(core.orders, [])
+        self.assertIn("openTime-missing", out)
+
+    def test_cooldown_skips_recent_topup(self):
+        # 该 pair 有补仓单 comment `tu=`（10min 前）< 冷却 120min → 不加仓。
+        ts = int((datetime.now(timezone.utc) - timedelta(minutes=10)).timestamp())
+        t = _trade(
+            1, "EUR_JPY", 3,
+            comment=f"MC-TOPUP prev=1 add=2 regime=STRONG tu={ts}",
+        )
+        core, out = self._drive([t], "STRONG_MOMENTUM", 0.7, 0.3, cooldown=120)
+        self.assertEqual(core.orders, [])
+        self.assertIn("Cooldown gate — SKIP", out)
+
+    def test_cooldown_passes_when_old_topup(self):
+        ts = int((datetime.now(timezone.utc) - timedelta(minutes=200)).timestamp())
+        t = _trade(
+            1, "EUR_JPY", 3,
+            comment=f"MC-TOPUP prev=1 add=2 regime=STRONG tu={ts}",
+        )
+        core, _ = self._drive([t], "STRONG_MOMENTUM", 0.7, 0.3, cooldown=120)
+        self.assertEqual(len(core.orders), 1)
+        self.assertEqual(core.orders[0]["units"], 2)  # 3 → 5
+
+    def test_cooldown_off_when_zero(self):
+        ts = int(datetime.now(timezone.utc).timestamp())
+        t = _trade(1, "EUR_JPY", 1, comment=f"MC-TOPUP prev=0 regime=STRONG tu={ts}")
+        core, _ = self._drive([t], "STRONG_MOMENTUM", 0.7, 0.3, cooldown=0)
+        self.assertEqual(len(core.orders), 1)
+
+    def test_topup_stamps_tu_in_comment(self):
+        # 补仓下单的 clientExtensions 必须带 `tu=<epoch>`（供下轮冷却判定）。
+        core, _ = self._drive([_trade(1, "EUR_JPY", 1)], "STRONG_MOMENTUM", 0.7, 0.3)
+        self.assertIn("tu=", str(core.orders[0]["ce"]))
 
     def test_direction_mismatch_no_action(self):
         core, out = self._drive([_trade(1, "EUR_JPY", 1)], "STRONG_MOMENTUM", 0.3, 0.7)
@@ -170,6 +288,7 @@ class TestTopupScan(unittest.TestCase):
     def test_sell_side_aligned(self):
         core, _ = self._drive([_trade(1, "EUR_JPY", -1)], "STRONG_MOMENTUM", 0.3, 0.7)
         self.assertEqual(core.orders[0]["action"], "SELL")
+        self.assertEqual(core.orders[0]["units"], 2)
 
     def test_switch_off_dormant(self):
         core, _ = self._drive(
@@ -204,6 +323,9 @@ class TestWiring(unittest.TestCase):
         self.assertIn("MIN_LOT_STRONG_ENABLED=", text)
         self.assertIn("MIN_LOT_LIVE=", text)
         self.assertIn("MIN_LOT_DEMO=", text)
+        self.assertIn("MIN_POSITION_HOLD_MIN=", text)
+        self.assertIn("MC_TOPUP_COOLDOWN_MIN=", text)
+        self.assertIn("MC_TOPUP_SPLIT_RATIOS=", text)
 
     def test_v3_reads_switch(self):
         text = (Path(PROJECT_ROOT) / "scheduled_runner_v3.py").read_text(
@@ -211,6 +333,9 @@ class TestWiring(unittest.TestCase):
         )
         self.assertIn('_env_or_config("MIN_LOT_STRONG_ENABLED"', text)
         self.assertIn("_mc_min_position_topup_scan_v31", text)
+        self.assertIn("_resolve_topup_split_ratios", text)
+        self.assertIn("_resolve_min_hold_min", text)
+        self.assertIn("_resolve_topup_cooldown_min", text)
 
 
 if __name__ == "__main__":
