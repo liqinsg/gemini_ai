@@ -248,6 +248,12 @@ DYNAMIC_LOT_MIN_SCALE=0.50
 - (a) 开启账户守卫：`run.env` 写 `EXPECT_ACCOUNT_ID`，连接错账户直接退出；
 - (b) 维持现状：在文档记录「守卫未启用，依赖 `-a`  Profile 选择」的风险与人工核对步骤。
 
+**Step 2b（Owner 第三轮拍板追加）**：runner argparse `--profile/-a` 默认 `2` → `1`（`scheduled_runner_v3.py:216`）。
+- 裸 `--live`（不带 `-a`）解析 profile1 live = `001-003-21515688-001`，与 cron `-a 1` 口径一致；
+- `-a 2` 仍映射 `001-003-21515688-002`（`config_oanda.py:78` 与 gitignored `.env:17` 未改，映射表保留）；
+- `scheduled_runner_v1441.py` 按 Owner 要求本轮不动；cron 命令行（`-a 1 --lots 8`）不变；
+- 副作用提示：`scripts/parallel_runner.sh` 裸跑 `--live --dry-run` 原隐式 profile2，现隐式 profile1（dry-run 不下单，仅账户上下文/持仓快照来源变化）。
+
 **Step 3: Commit**（仅文档或仅一行 env 注释）。
 
 ---
@@ -302,6 +308,7 @@ DYNAMIC_LOT_MIN_SCALE=0.50
 | `python -m pytest tests/test_mc_cache_failure_logging.py tests/test_netcap_boost_gate.py tests/test_prob_zone_fallback.py tests/test_atr_min_filter.py tests/test_dynamic_lot_tiers.py -q` | 新增全绿（unittest/pytest 均可） |
 | `python -m pytest tests/ -q` | 不新增失败；基线对照 `docs/HANDOFF_2026-11-27.md` §5（16F/194P 既有漂移不得扩大） |
 | dry-run：`python scheduled_runner_v3.py --live -a 1 --lots 8 --dry-run`（对齐 cron 口径） | 出现 `[MC] Cached n/4` 或明确 `[MC] … unavailable`；`Skip low-vol` 计数；`[CONFIG] DYNAMIC_LOT … tier1=1.5ATR→0.75 tier2=2.5ATR→0.5`；`[NETCAP] MC=NO_MC_DATA → keep base cap` |
+| 裸跑默认 profile：`python scheduled_runner_v3.py --live --dry-run`（不带 `-a`） | 横幅 `Profile : profile1`、`Account : 001-003-21515688-001`，锁名含 `_p1.lock`；显式 `-a 2` 仍解析 `...002`（映射未改） |
 | 远端连通：`curl -s …/api/latest/all.json` 取 `generated_utc` | 与 producer 最新日期一致；连续缺失超过 1 个工作日即触发 Task 1 告警排查 |
 
 ---
@@ -316,6 +323,7 @@ DYNAMIC_LOT_MIN_SCALE=0.50
 - [x] T5：档位 1.5→0.75、2.5→0.50；**Owner 已按 cron 名义 8 手确认（tier1=6 / tier2=4，旧 4/2）**；直接 live；并发上限 4、每周期 1 笔、`--lots` 优先级不变
 - [x] T6：删除两个日历闭市辅助函数（grep 确认无引用）— 已实现
 - [x] T7：`EXPECT_ACCOUNT_ID` 默认关闭（文档化 + run.env 注释样例）；`-a n` 只选 profile 键，不等同账户硬校验；profile2 live 默认 `001-003-21515688-002`（以 OANDA 后台为准）
+- [x] T7+（Owner 第三轮追加，v3 only）：runner `--profile/-a` 默认 `2` → `1`；裸 `--live` 默认落 profile1 = `...001`；`-a 2` → `...002` 映射保留；`scheduled_runner_v1441.py` 不动 — 已实现
 - [ ] T8：外部仓任务另立会话执行（P0 pandas_ta 优先；本仓库代码不涉及）
 
 ---
@@ -348,6 +356,7 @@ DYNAMIC_LOT_MIN_SCALE=0.50
 | T5 | `run.env` §6（T1=1.5、T2=2.5、TIER1_SCALE=0.75、MIN=0.50）；`scheduled_runner_v3.py` 默认值/解析/`_dlot_scale_for_extension`/横幅 | 名义 8 手（cron `--lots 8`，Owner 已确认）：tier1 4→6、tier2 2→4；反向回调恒 1.0；异常 fail-open 1.0 |
 | T6 | `utils/trading_core.py`、`utils/utils.py` | 删除 `forex_market_closed()`；`trading_core.py` 移除未再使用的 `ZoneInfo` import；注释指回 `config_oanda.is_market_open()` |
 | T7 | `run.env` §2b | 守卫默认关闭，注释样例 `EXPECT_ACCOUNT_ID=001-003-21515688-002`；说明 `-a n` 仅选 profile 键 |
+| T7+ | `scheduled_runner_v3.py` argparse（L216） | `--profile/-a` 默认 `2`→`1`；裸 `--live` = profile1 `...001`；`-a 2` 仍映射 `...002`；`config_oanda.py:78` / `.env:17` 未改；v1441 不动；无新增测试（不影响 27 passed） |
 
 ### 10.2 新增测试文件
 
@@ -370,6 +379,7 @@ python -m pytest tests/test_mc_cache_failure_logging.py tests/test_netcap_boost_
     tests/test_prob_zone_fallback.py tests/test_atr_min_filter.py tests/test_dynamic_lot_tiers.py -q
 python -m pytest tests/ -q   # 对照 HANDOFF §5 基线，新增失败必须为 0
 python scheduled_runner_v3.py --live -a 1 --lots 8 --dry-run   # 观察横幅与门槛/MC 日志（对齐 cron 口径）
+python scheduled_runner_v3.py --live --dry-run                 # T7+ 追加：不带 -a 应默认 profile1 / ...001（横幅 Account 与锁名 _p1 核实）
 ```
 
 全绿后按 Task 粒度 commit（T1/T2/T3/T4/T5/T6/T7 分开），禁止把 T8（ai_training_cnn）混入本仓 commit。
@@ -391,3 +401,4 @@ python scheduled_runner_v3.py --live -a 1 --lots 8 --dry-run   # 观察横幅与
   - 既有 R:R<1.2 跳过（0.14 / 0.08）属暂缓项，符合预期；本轮 `No qualifying signals → HOLD`，无新订单。
 - 名义手数已核实并经 Owner 确认：crontab 行为 `--live -a 1 --lots 8`（profile1 live = `001-003-21515688-001`），`LIVE_LOT_SIZE=8` 与 CLI 一致；Task 5 按名义 8 手执行 tier1=6 / tier2=4。
 - 全量旧套件按 Owner 要求本轮不强制；基线对照见 `docs/HANDOFF_2026-11-27.md` §5。
+- Owner 追加（T7+，第三轮拍板，v3 only）：`scheduled_runner_v3.py:216` argparse `--profile/-a` 默认 `2`→`1`。**待服务器核实**：裸跑 `python scheduled_runner_v3.py --live --dry-run` 应显示 `Profile : profile1`、`Account : 001-003-21515688-001`、锁名 `…_p1.lock`；显式 `-a 2` 仍为 `...002`。该默认值不被 5 个新测试覆盖，27 passed 不受影响；`scripts/parallel_runner.sh` 裸 `--live --dry-run` 的隐式账户上下文由 profile2 变为 profile1（dry-run 不下单）。

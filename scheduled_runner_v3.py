@@ -213,7 +213,7 @@ _parser = argparse.ArgumentParser(
     description="Base-Currency Strength Strategy — Multi-Group v4"
 )
 _parser.add_argument(
-    "--profile", "-p", "--account", "-a", dest="profile", type=int, default=2
+    "--profile", "-p", "--account", "-a", dest="profile", type=int, default=1
 )
 _parser.add_argument("--live", action="store_true")
 _parser.add_argument("--debug", type=int, choices=[1, 2, 3])
