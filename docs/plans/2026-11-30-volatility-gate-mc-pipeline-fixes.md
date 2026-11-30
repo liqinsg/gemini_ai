@@ -178,39 +178,40 @@ elif _global_mc == "NO_MC_DATA":
 
 ---
 
-## Task 5 [P2] DYNAMIC_LOT 档位放松：强趋势不砍到 1 手
+## Task 5 [P2] DYNAMIC_LOT 档位放松：强趋势不被砍到底层
 
-**现状**：`run.env:65-68` tier1=1.0ATR→0.5、tier2=2.0ATR→0.25、`MIN_SCALE=0.25`；名义 4 手在 tier2 直接变 1 手。设计原意是波动大=风险大应轻仓，但趋势 Bot 在强趋势中应保持在场；极端波动才温和降仓。
+**现状**：`run.env` tier1=1.0ATR→0.5、tier2=2.0ATR→0.25、`MIN_SCALE=0.25`。**cron 实盘名义手数 = `--lots 8`（crontab 实证：`--live -a 1 --lots 8`）**，旧档下 tier1→4 手、tier2→2 手；极端追势被压到名义的 1/4。设计原意是波动大=风险大应轻仓，但趋势 Bot 在强趋势中应保持在场；极端波动才温和降仓。
 
 **Files:**
-- Modify: `run.env:65-68`
-- Modify: `scheduled_runner_v3.py:1781-1826`（配置加载）、`3389-3441`（`_compute_extension_lot_scale`）、`4802-4812`（<1 单位跳过规则保留）
-- Test: 新增 `tests/test_dynamic_lot_tiers.py`
+- Modify: `run.env` §6
+- Modify: `scheduled_runner_v3.py`（配置加载区、`_dlot_scale_for_extension`、`_compute_extension_lot_scale`、横幅）
+- Test: `tests/test_dynamic_lot_tiers.py`
 
-**Step 1: 失败测试（档位表）**
+**Step 1: 档位表（scale 系数；整数手数 = `int(nominal × scale + 0.5)`）**
 
-| extension（追势同向） | 当前 scale | 目标 scale |
-|---|---|---|
-| < 1.5 ATR（含反向回调） | 1.0 / 0.5 | 1.0 |
-| 1.5 ≤ ext < 2.5 | 0.5 | 0.75 |
-| ≥ 2.5 | 0.25 | 0.50 |
+| extension（追势同向） | 旧 scale → 8 手单位 | 新 scale → 8 手单位 | 新 scale → 4 手对照 |
+|---|---|---|---|
+| < 1.5 ATR（含反向回调） | 1.0 → 8 | 1.0 → 8 | 1.0 → 4 |
+| 1.5 ≤ ext < 2.5 | 0.50 → 4 | 0.75 → 6 | 0.75 → 3 |
+| ≥ 2.5 | 0.25 → 2 | 0.50 → 4 | 0.50 → 2 |
 
-断言：名义 4 手时最深档 `int(4×0.50)=2`，不再出现 1 手；反向（回调）信号恒为 1.0；计算异常 fail-open 回 1.0。
+断言：最深档在名义 8 下 `int(8×0.50)=4`、名义 4 下 `int(4×0.50)=2`；反向（回调）信号恒为 1.0；计算异常 fail-open 回 1.0。
 
 **Step 2: 实现**
 ```ini
 DYNAMIC_LOT_ENABLED=true
 DYNAMIC_LOT_TIER1_ATR=1.5
 DYNAMIC_LOT_TIER2_ATR=2.5
+DYNAMIC_LOT_TIER1_SCALE=0.75
 DYNAMIC_LOT_MIN_SCALE=0.50
 ```
-代码常量默认值同步（`runner:1788-1821`）；`reason` 文案更新（`chase_tier1_075` / `chase_tier2_050`）。
+代码常量默认值同步；`reason` 文案 `chase_tier1_075` / `chase_tier2_floor`。
 
-**Step 3: 验证**：测试绿；`py_compile`；dry-run 核对 `📐 [动态仓位] ... units=4→2` 级别日志；确认 `--lots` 优先级不变（`runner:6938-6949` 不动）。
+**Step 3: 验证**：测试绿；`py_compile`；实盘周期横幅核对 `tier1=1.5ATR→0.75 tier2=2.5ATR→0.5`；`--lots` 优先级（`_resolve_effective_lots`）不动。
 
-**Step 4: Commit**：`feat(sizing): relax dynamic-lot tiers (0.75/0.50) so strong trends keep ≥2 units`
+**Step 4: Commit**：`feat(sizing): relax dynamic-lot chase tiers to 0.75/0.50`
 
-> **Owner 批准项**：这是真实资金下单手数变化；批准前可先在 practice 账户跑影子日志（`logs/lots_sizing_shadow_*.jsonl`）对比两周再上 live。
+> **Owner 批准项（2026-11-30 复核）**：已授权直接 live、不跑 practice 影子周。注意名义基准是 **8 手**而非早前讨论的 4 手：最深档由旧 2 手升到 4 手、tier1 由 4 升到 6；并发上限 4 笔、每周期 1 笔、prob-zone F_LO=0.25（→2 手下限）不变。若希望最深档维持约 2 手，备选：① cron 改 `--lots 4`；② `DYNAMIC_LOT_MIN_SCALE=0.25` 仅放松 tier1。提交 C4 前需 Owner 确认按 8 手口径执行。
 
 ---
 
@@ -344,7 +345,7 @@ DYNAMIC_LOT_MIN_SCALE=0.50
 | T2 | `scheduled_runner_v3.py` `_netcap_should_boost`（~L3001）+ 调用点（~L6658） | 按**原始标签**判定（不用 `_clean_mc_regime`，它会把 `NO_MC_DATA` 归一成 NEUTRAL）：仅 NEUTRAL(gap≥1.8)/STRONG_MOMENTUM 可提额；`NO_MC_DATA`/空/CONSOLIDATION 保持 base 并打印说明；STRONG_GAP 合成分支本就只认 `NEUTRAL` 精确值，不受影响 |
 | T3 | `utils/prob_zone_sizing.py` `load_prob_index` + `_remote_prob_bundle` + `_filter_fresh` | 本地无快照→远程 `get_mc_data` 回源；`pairs` 列表归一到 `XXX=X` 键；带 `belief.expires_utc` 的过期记录剔除；无 belief 旧记录保持宽容路径；异常一律 `{}` |
 | T4 | `custom_strategy_v3.py`：`__init__`（新增 2 参数）、`_atr_low_vol_gate`（新方法）、信号循环门槛块；`config_bot.py` L45-52 / profile3 dict；`config.py` L154-162 标注；`scheduled_runner_v3.py` 两处策略实例透传 | 硬地板 6.0 pips + 0.045%；override 旁路默认关；门槛脱离 `ENABLE_ATR_SLTP`；z ≤ −1.0 影子记录不阻断；`low_vol_atr` 计数 |
-| T5 | `run.env` §6（T1=1.5、T2=2.5、TIER1_SCALE=0.75、MIN=0.50）；`scheduled_runner_v3.py` 默认值/解析/`_dlot_scale_for_extension`/横幅 | 名义 4 手：tier1→3、tier2→2（旧 2/1）；反向回调恒 1.0；异常 fail-open 1.0 |
+| T5 | `run.env` §6（T1=1.5、T2=2.5、TIER1_SCALE=0.75、MIN=0.50）；`scheduled_runner_v3.py` 默认值/解析/`_dlot_scale_for_extension`/横幅 | 名义 8 手（cron `--lots 8`）：tier1 4→6、tier2 2→4；反向回调恒 1.0；异常 fail-open 1.0；提交前待 Owner 按 8 手口径确认 |
 | T6 | `utils/trading_core.py`、`utils/utils.py` | 删除 `forex_market_closed()`；`trading_core.py` 移除未再使用的 `ZoneInfo` import；注释指回 `config_oanda.is_market_open()` |
 | T7 | `run.env` §2b | 守卫默认关闭，注释样例 `EXPECT_ACCOUNT_ID=001-003-21515688-002`；说明 `-a n` 仅选 profile 键 |
 
@@ -356,7 +357,7 @@ DYNAMIC_LOT_MIN_SCALE=0.50
 | `tests/test_netcap_boost_gate.py` | NO_MC_DATA 不提额；NEUTRAL gap 阈值；STRONG 直接提；CONSOLIDATION/未知不提；畸形 gap 不抛 |
 | `tests/test_prob_zone_fallback.py` | 本地优先；远程 pairs 归一；过期 belief 剔除、无 belief 保留；远程失败 `{}`；不支持时间框架不触后端 |
 | `tests/test_atr_min_filter.py` | 缺 ATR 拒；绝对/相对硬地板拒；quiet 仅影子；健康放行；bypass 开/关两向 |
-| `tests/test_dynamic_lot_tiers.py` | 三档映射；名义 4 手最深档=2；配置覆盖；反向不减；取数异常 fail-open |
+| `tests/test_dynamic_lot_tiers.py` | 三档映射；名义 8 最深档=4、名义 4=2；配置覆盖；反向不减；取数异常 fail-open |
 
 ### 10.3 服务器执行顺序（每步绿了再下一步）
 
