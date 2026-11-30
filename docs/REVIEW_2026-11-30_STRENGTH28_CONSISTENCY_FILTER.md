@@ -199,44 +199,52 @@
 
 ---
 
-## 11. 补仓限速改造（2026-12-01 · T4 规则升级：v3.1「+1」→ 网格跳格 + 最小持仓门槛）
+## 11. 补仓限速改造（2026-12-01 · T4/T5 规则升级：v3.1「+1」→ 网格跳格 → **一次到位** + 最小持仓门槛）
 
 > 冻结后修订（Owner 驱动）。对应文件：`scheduled_runner_v3.py`、`config_bot.py`、`run.env`。
+> **T5 修订（2026-12-01）**：Owner 定「补仓一次到位」。网格跳格（`(1,3,5,10)` 逐格爬升）已废弃；改为**单笔直接补到目标手数**，目标口径与新开仓一致（regime 档 → prob-zone 缩仓）。
 
 ### 11.1 背景
-v3.1「每轮固定 +1」在运行周期较短时会**逐轮迅速堆满**（首次入 1 手 → 每轮 +1 → 很快到满格），与期望的"少量、渐进、受节奏约束"相悖。Owner 决定改为**网格跳格**并加**最小持仓门槛**。
+v3.1「每轮固定 +1」在运行周期较短时会**逐轮迅速堆满**（首次入 1 手 → 每轮 +1 → 很快到满格），与期望的"少量、渐进、受节奏约束"相悖。先改为**网格跳格**（T4）；T5 进一步收敛为**一次到位**：不再逐格爬升，单笔直接补到目标手数，且目标口径与新开仓统一（`regime 档 → prob-zone 缩仓`）。
 
 ### 11.2 最终规则（实现为准）
 | 项 | 规则 |
 |---|---|
-| **最小持仓门槛** | 该 pair **最早 `openTime`** 起算年龄 `< MIN_POSITION_HOLD_MIN`（默认 **120min**）→ **不加仓**；`openTime` 缺失亦不加（**fail-safe**）。 |
+| **有效信号 / 新保护价** | 补仓必须有本轮策略对该 pair 生成的**同方向有效信号**；缺信号或方向不符 → 不补。补仓单使用该信号新计算的 `entry/SL/TP`，不继承任意一笔旧 trade 的保护价。 |
+| **最小持仓门槛** | 该 pair **最早 `openTime`** 起算年龄 `< MIN_POSITION_HOLD_MIN`（默认 **120min**）→ **不加仓**；`openTime` 缺失亦不加（**fail-safe**）。**每轮只判一次**（按 pair 年龄，非逐格重复判）。 |
 | **补仓冷却门槛** | 距该 pair **上次补仓**（持仓 comment 里 `tu=<epoch>`）不足 `MC_TOPUP_COOLDOWN_MIN`（默认 **120min**）→ **不加仓**。补仓下单时写入 `tu=<epoch>`（路线 A：以服务器为准；OANDA 逐单分离**不并单**，故 comment 持久可读）。 |
-| **网格跳格** | 格子 = `_EFFECTIVE_LOTS × MC_TOPUP_SPLIT_RATIOS` **四舍五入取整（half-up）**、去重升序、封顶 `_EFFECTIVE_LOTS`；从当前手数跳到**下一个更高的格子**（不再每轮 +1）；**已在满格 → 不加**。 |
-| **默认比例** | `0.125 / 0.25 / 0.5 / 1.0`（相对名义手数）→ `_EFFECTIVE_LOTS=10` 得 `(1,3,5,10)`；`=8` 得 `(1,2,4,8)`（与旧阶梯一致）。 |
-| **first_entry_units** | 仅用于日志（缺失 → 回退 `LIVE_LOT_SIZE`）；**v3.1「单次 ≤ 首仓 50%」上限随 +1 规则一并移除**。 |
-| **互斥** | 启用即网格，旧阶梯 `_MC_LOT_LADDER_MULT=(1,2,4,8)` 自动跳过（仅保留函数）。 |
+| **一次到位（T5）** | 目标手数 `target = clamp(prob-zone(regime 档, side), _MC_MIN_LOT, _EFFECTIVE_LOTS)`；**单笔补 `add = target − 当前手数`**。`target ≤ 当前` → **不加**（不再逐格爬升）。目标口径与新开仓 `_execute_single_signal` **完全一致**（同用 `compute_prob_plan`，shrink-only、fail-closed 到 `F_LO`）。 |
+| **[已废弃] 网格跳格** | T4 的格子（`_EFFECTIVE_LOTS × MC_TOPUP_SPLIT_RATIOS` 四舍五入）与"跳到下一格"已停用；`_topup_grid_levels` / `_next_grid_units` 函数保留但**不再被调用**。 |
+| **[已废弃] 默认比例** | `MC_TOPUP_SPLIT_RATIOS` 不再被读取（保留键兼容）。 |
+| **first_entry_units** | 仅用于日志（缺失 → 回退 `LIVE_LOT_SIZE`）。 |
+| **互斥** | 启用即一次到位；旧阶梯 `_MC_LOT_LADDER_MULT=(1,2,4,8)` 与网格均已停用（仅保留函数）。 |
 
 ### 11.3 新增配置键（run.env 可手改，非 hard code）
 - `MIN_POSITION_HOLD_MIN=120`（分钟；≤0 = 关闭门槛）
 - `MC_TOPUP_COOLDOWN_MIN=120`（分钟；距上次补仓未满则不加仓；≤0 = 关闭）
-- `MC_TOPUP_SPLIT_RATIOS=0.125,0.25,0.5,1.0`（逗号/分号分隔，相对 `_EFFECTIVE_LOTS`）
+- `MC_TOPUP_SPLIT_RATIOS=0.125,0.25,0.5,1.0`（**[已废弃]** 一次到位后不再读取，保留键兼容）
 - 三者均已登记 `config_bot._GLOBAL_CONSTANT_KEYS`，并进 runner 的 run.env 白名单。
 - 解析优先级：**run.env > config_bot.py > 内置默认**。
 
 ### 11.4 关键日志
-- 入口：`[MC-TOPUP] rule=grid (ladder 1/2/4/8 disabled) | grid=[...] max=N hold≥120min cooldown≥120min`
-- 跳格：`[POSITION] Same-direction exists → grid jump +X (a→b | grid=[...] first=N)`
+- 入口：`[MC-TOPUP] rule=one-shot (grid stepping disabled) | target=regime-tier×prob-zone max=N hold≥120min cooldown≥120min`
+- 一次到位：`[POSITION] Same-direction exists → one-shot to target +X (a→b | tier=t first=N)`
 - 持仓门槛：`[POSITION] Hold-time gate — SKIP (... 持仓 Tmin < MIN_POSITION_HOLD_MIN=120min → 不加仓)`
 - 冷却门槛：`[POSITION] Cooldown gate — SKIP (... 距上次补仓 Tmin < MC_TOPUP_COOLDOWN_MIN=120min → 不加仓)`
-- 满格：`[POSITION] At MAX grid — cannot increment (...)`
+- 信号门槛：无同方向本轮信号时 `[MC-TOPUP] ... no fresh strategy signal → SKIP`；补仓提交行包含 `fresh entry=... SL=... TP=...`
+- prob-zone 缩仓/跳过：`[LOTS/PROB] ...`；跳过时 `[MC-TOPUP] ... prob-zone SKIP (...) → 不补仓`。
+- 已达目标：`[POSITION] At target — cannot increment (... a 已达目标 b 手 | tier=t → 不加仓)`
+- 提交：`[MC-TOPUP] ... a→b 手 (+X) | rule=one-shot first=N max=M hold≥... cooldown≥... | fresh entry=... SL=... TP=...`
+- Stage 2b cap guard 记录键：`units_from` / `units_to`（原 `rung_from` / `rung_to`）。
 
 ### 11.5 验收
-- `pytest tests/test_mc_min_position.py tests/test_stage2b_topup_cap_guard.py -q` → **69 passed**。
-- `pytest tests/test_stage1_topup_cap_order.py -q` → **7 passed**。
+- `python -m unittest tests.test_mc_min_position tests.test_pick_global_basket_exposure tests.test_stage1_topup_cap_order tests.test_stage2b_topup_cap_guard` → **76 passed**。
+- 新增回归先稳定失败；临时撤掉 runner 修复后主回归重新失败（反向证明）。
 
 ### 11.6 已定 / 说明
 - **路线 A 已采纳**（Owner 定）：以**服务器为准**。OANDA 开仓在下单层面**不并单**（trades 端点逐单分离；只有 positions 端点才合并），故补仓单的 `tu=` comment 持久可读。读取端与现有 `feu=` 同一机制（`trades.OpenTrades` → 逐单 comment）。
 - 两个门槛同时生效：持仓门槛管"首仓够不够老"（等效于首次补仓的最短等待），冷却门槛管"两次补仓之间的节奏"。任一未满 → 不加仓。
+- 补仓扫描在本轮策略信号生成后执行；新保护价来自同 pair、同方向的有效策略信号。策略没有给出有效信号时，即使 MC 强势也不补仓。
 
 ### 11.7 OANDA netting 语义补充（FIFO）
 - **开仓不并单**：同向补仓下单会**新建一条独立 trade**（自带 `tu=`/`openTime`/comment），不会合并进已有 trade —— 这是路线 A 成立的根本。
@@ -248,5 +256,14 @@ v3.1「每轮固定 +1」在运行周期较短时会**逐轮迅速堆满**（首
 | 补仓冷却 | 各 trade 里 **最大** `tu=` | 补仓单最新，FIFO 先吃最老的**首仓**，`tu=` 最后才动 | 稳健（冷却不会被误清） |
 
 - 补仓方向恒与持仓**同向**（反向直接 `Opposite direction exists — SKIP`），不会触发 FIFO 反手。
-- `Trade ID ≠ Order ID`：本功能用 comment tag（`tu=`）而非 tradeID，不受影响；写入的正是 `clientExtensions.comment`，可原样读回。
+- `Trade ID ≠ Order ID`：本功能用 comment tag（`tu=`）而非tradeID，不受影响；写入的正是 `clientExtensions.comment`，可原样读回。
 
+---
+
+## 12. 每策略组单周期择一（2026-12-01）
+
+- **规则**：`_pick_global_basket` 仍按全局排名和既有持仓/货币净敞口门槛筛选；每个已接受的 `STRATEGY_GROUPS`（当前 JPY/USD/CHF）候选，在**同一周期**最多一单。较高排名候选若被持仓、方向或净敞口规则拒绝，不占组名额；继续扫描该组下一候选，直到有一单被接受。
+- **跨组保留**：组名额彼此独立；例如选中 JPY 组 `EUR_JPY` 后，USD 组 `EUR_USD` 仍可入选，前提是 `--max-entries` 和货币净敞口限制允许。篮子最多仍受全局 `--max-entries` 限制。
+- **范围说明**：这是“每周期每组最多一笔新单”，不是“同组已有持仓就整组禁开”；已有持仓仍由原有 pair 幂等、净敞口和持仓数规则处理。
+- **关键日志**：同组本周期已有入选单时输出 `[GROUP CAP <group>] one entry already selected this cycle`。
+- **验收**：`tests/test_pick_global_basket_exposure.py` 覆盖“JPY 组只选最高排名一单，同时允许 USD 组候选入篮”。

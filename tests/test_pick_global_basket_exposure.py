@@ -215,7 +215,11 @@ def _load_runner(monkeypatch, max_entries="1"):
     )
 
     # The runner builds a TradingCore at import time from the profile above.
-    monkeypatch.setattr(sys, "argv", ["scheduled_runner_v3.py", "--max-entries", max_entries])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["scheduled_runner_v3.py", "--profile", "2", "--max-entries", max_entries],
+    )
 
     spec = importlib.util.spec_from_file_location("scheduled_runner_v3_under_test", RUNNER_PATH)
     runner = importlib.util.module_from_spec(spec)
@@ -253,36 +257,45 @@ def _picked_pairs(basket):
 
 
 # ---------------------------------------------------------------------------
-# Case 1 — legitimate cross-pair structure must NOT be vetoed on the quote side
+# Case 1 — quote-side exposure must not trigger a base-thesis veto
 # ---------------------------------------------------------------------------
 def test_quote_side_opposition_does_not_veto(monkeypatch):
     """
-    Core P0-A assertion: a quote currency's opposite sign must never veto a signal
-    on thesis grounds, even when the pending quote exposure is large and the base
-    thesis is neutral (net 0).
-
-    GBP_JPY BUY establishes GBP +1 / JPY -1. EUR_JPY BUY establishes EUR +1 /
-    JPY -1. Both JPY entries are quote-side and neither base (GBP, EUR) is opposed,
-    so both must be picked. The JPY quote exposure is deliberately far beyond
-    CROSS_MAX_NET_PER_CCY to prove the OPPOSES gate does not key off the quote side.
-
-    (The NET CAP guard would reject this in a real run — that is covered separately
-    below; here the only gate that could veto is OPPOSES.)
+    A BUY of GBP_JPY offsets existing positive JPY exposure on the quote side.
+    It must not be rejected by the base-thesis OPPOSES check.
     """
     runner = _load_runner(monkeypatch)
 
     all_results = [
         _group("JPY", "JPY-STRENGTH", [
             _signal("GBP_JPY", "BUY", 1.8),
-            _signal("EUR_JPY", "BUY", 1.6),
         ]),
     ]
 
     basket = runner._pick_global_basket(
-        all_results, max_entries=2, open_net={}, held=set()
+        all_results, max_entries=1, open_net={"JPY": 1}, held=set()
     )
 
-    assert _picked_pairs(basket) == ["GBP_JPY", "EUR_JPY"]
+    assert _picked_pairs(basket) == ["GBP_JPY"]
+
+
+def test_basket_selects_at_most_one_entry_per_group_but_keeps_other_groups(monkeypatch):
+    runner = _load_runner(monkeypatch)
+    all_results = [
+        _group("JPY", "JPY-STRENGTH", [
+            _signal("EUR_JPY", "SELL", 1.8),
+            _signal("GBP_JPY", "SELL", 1.6),
+        ]),
+        _group("USD", "USD-STRENGTH", [
+            _signal("EUR_USD", "SELL", 1.5),
+        ]),
+    ]
+
+    basket = runner._pick_global_basket(
+        all_results, max_entries=3, open_net={}, held=set()
+    )
+
+    assert _picked_pairs(basket) == ["EUR_JPY", "EUR_USD"]
 
 
 def test_quote_side_opposition_does_not_produce_opposes(monkeypatch, capsys):
@@ -295,12 +308,11 @@ def test_quote_side_opposition_does_not_produce_opposes(monkeypatch, capsys):
     all_results = [
         _group("JPY", "JPY-STRENGTH", [
             _signal("GBP_JPY", "BUY", 1.8),
-            _signal("EUR_JPY", "BUY", 1.6),
         ]),
     ]
 
     runner._pick_global_basket(
-        all_results, max_entries=2, open_net={}, held=set()
+        all_results, max_entries=1, open_net={"JPY": 1}, held=set()
     )
 
     out = capsys.readouterr().out

@@ -13,7 +13,7 @@ computation moved BEFORE the TOPUP call). These tests close that gap:
   (d) failure mode     — if the MC block raises, TOPUP is NOT called.
 
 No broker/network access: every collaborator on the path is mocked, and the
-cycle is unwound with a sentinel right after the TOPUP call site.
+cycle is unwound at basket selection after signals and TOPUP have run.
 """
 
 import contextlib
@@ -91,6 +91,20 @@ def _drive(
             raise RuntimeError("mc regime boom")
         return regime
 
+    def _group_side_effect(group_name, group_cfg, global_scores):
+        events.append("signals")
+        return {
+            "group_name": group_name,
+            "cfg": group_cfg,
+            "signals": [{
+                "pair": "USD_JPY",
+                "action": "BUY",
+                "entry": 150.0,
+                "stop_loss": 149.0,
+                "take_profit": 152.0,
+            }],
+        }
+
     patches = [
         mock.patch.object(
             runner, "_acquire_profile_lock", mock.MagicMock(return_value=None)
@@ -125,6 +139,9 @@ def _drive(
         mock.patch.object(runner, "_maintain_group_positions", mock.MagicMock()),
         mock.patch.object(runner, "_weak_exit_scan_v31", mock.MagicMock()),
         mock.patch.object(runner, "_scale_out_scan_v31", mock.MagicMock()),
+        mock.patch.object(runner, "_run_single_group", mock.MagicMock(side_effect=_group_side_effect)),
+        mock.patch.object(runner, "_build_open_exposure", mock.MagicMock(return_value=({}, set()))),
+        mock.patch.object(runner, "_pick_global_basket", mock.MagicMock(side_effect=_StopCycle)),
         mock.patch.object(runner, "_load_mc_cache", mock.MagicMock()),
         mock.patch.object(
             runner, "_load_prob_index", mock.MagicMock(return_value={})
@@ -135,9 +152,7 @@ def _drive(
             mock.MagicMock(side_effect=_regime_side_effect),
         ),
         mock.patch.object(runner, "_mc_min_position_topup_scan_v31", topup),
-        mock.patch.object(
-            runner, "_print_mc_snapshot", mock.MagicMock(side_effect=_StopCycle)
-        ),
+        mock.patch.object(runner, "_print_mc_snapshot", mock.MagicMock()),
         mock.patch.object(runner, "_strategy_groups", groups),
         mock.patch.object(
             runner._config_bot, "STRENGTH_PAIRS", strength_pairs, create=True
@@ -174,13 +189,14 @@ def test_a_topup_gets_this_cycle_caps_not_stale_globals():
     scores = {"A": 0.1, "B": 0.2}
     topup, events = _drive(["USD_JPY"], _mk_groups(), scores, "STRONG_MOMENTUM")
 
-    # Ordering: MC regime resolved BEFORE TOPUP.
-    assert events == ["mc_regime", "topup"]
+    # Ordering: resolve MC, generate valid strategy signals, then TOPUP.
+    assert events == ["mc_regime", "signals", "topup"]
     assert topup.call_count == 1
     _, kwargs = topup.call_args
     assert kwargs["cross_net_cap"] == max(base, 3)
     assert kwargs["max_open_positions"] == runner.MC_STRONG_MOMENTUM_MAX_POSITIONS
     assert kwargs["cap_guard_mode"] == "off"
+    assert kwargs["fresh_signals_by_pair"]["USD_JPY"]["stop_loss"] == 149.0
     # Proof the stale globals were NOT read.
     assert kwargs["cross_net_cap"] != 999
     assert kwargs["max_open_positions"] != 999
@@ -194,6 +210,7 @@ def test_b_no_mc_pairs_uses_defaults_and_still_calls_topup():
 
     # Empty pair universe -> _get_global_mc_regime is not called at all.
     assert "mc_regime" not in events
+    assert events == ["signals", "topup"]
     assert topup.call_count == 1
     _, kwargs = topup.call_args
     assert kwargs["cross_net_cap"] == runner._CROSS_NET_CAP_BASE

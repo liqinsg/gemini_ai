@@ -210,10 +210,12 @@ class _Base(unittest.TestCase):
 
         if broker is not None:
             snap_mock = MagicMock(side_effect=broker.snapshot)
+            signal_source = broker.trades
         else:
             if snapshot_seq is None:
                 snapshot_seq = [trades]
             seq = [list(s) for s in snapshot_seq]
+            signal_source = seq[0]
             snap_mock = MagicMock()
 
             def _side():
@@ -223,6 +225,27 @@ class _Base(unittest.TestCase):
                 return list(seq[min(idx, len(seq) - 1)])
 
             snap_mock.side_effect = _side
+
+        _net_by_pair = {}
+        for _trade_record in signal_source:
+            _pair = _trade_record["instrument"]
+            try:
+                _units = float(_trade_record.get("currentUnits", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            _net_by_pair[_pair] = _net_by_pair.get(_pair, 0.0) + _units
+        fresh_signals_by_pair = {}
+        for _pair, _net_units in _net_by_pair.items():
+            if not _net_units:
+                continue
+            _side = "BUY" if _net_units > 0 else "SELL"
+            fresh_signals_by_pair[_pair] = {
+                "pair": _pair,
+                "action": _side,
+                "entry": 1.0,
+                "stop_loss": 0.9 if _side == "BUY" else 1.1,
+                "take_profit": 1.1 if _side == "BUY" else 0.9,
+            }
 
         if ce_spy is not None:
 
@@ -252,6 +275,14 @@ class _Base(unittest.TestCase):
                 "_fetch_mc_direction_prob",
                 prob_fn or (lambda pair: {"p_up": 0.7, "p_down": 0.3}),
             ),
+            patch.object(
+                runner,
+                "_compute_prob_plan",
+                lambda rec, direction, cfg, base_lot, regime=None: {
+                    "skip": False, "reason": "ok", "size_units": int(base_lot),
+                },
+            ),
+            patch.object(runner, "_log_sizing_shadow", lambda *a, **k: None),
             patch.object(runner, "build_client_extensions", _ce),
             patch.object(runner, "_mc_topup_cap_guard_shadow_log", rec),
         ]
@@ -266,6 +297,7 @@ class _Base(unittest.TestCase):
                 cross_net_cap=cross_net_cap,
                 max_open_positions=max_open_positions,
                 cap_guard_mode=mode,
+                fresh_signals_by_pair=fresh_signals_by_pair,
             )
         return core, rec, snap_mock, buf.getvalue()
 
@@ -493,7 +525,7 @@ class TestShadowRefresh(_Base):
         observably differ. Netting merge fills are covered in TestNettingMerge.
         """
         initial = [_trade(1, "EUR_JPY", 1), _trade(2, "GBP_JPY", 1)]
-        after_fill = initial + [_trade(3, "EUR_JPY", 1)]  # new trade observed
+        after_fill = initial + [_trade(3, "EUR_JPY", 3)]  # new trade observed (one-shot +3)
         core, rec, snap, _ = self._drive(
             initial,
             mode="shadow",
@@ -516,7 +548,7 @@ class TestShadowRefresh(_Base):
         self.assertEqual(ref[0]["instrument"], "EUR_JPY")
         self.assertEqual(ref[0]["fill_kind"], "new_trade")
         self.assertTrue(ref[0]["matched"])
-        self.assertEqual(ref[0]["submitted_units"], 1)
+        self.assertEqual(ref[0]["submitted_units"], 3)
 
     def test_refresh_failure_never_blocks_or_changes_flow(self):
         """item: shadow refresh failure stops shadow eval only — never blocks."""
@@ -586,28 +618,28 @@ class TestNettingMerge(_Base):
         self.assertEqual(guards[0]["runtime_net"], guards[1]["runtime_net"])
         self.assertEqual(guards[1]["runtime_count"], 2)
 
-    def test_grid_jump_not_bounded_under_netting(self):
-        """item 1c: with caps NOT already reached, every grid jump is allowed.
+    def test_one_shot_not_bounded_under_netting(self):
+        """item 1c: with caps NOT already reached, the one-shot topup is allowed.
 
-        Grid rule (max_lots=4 → grid (1,2,4)): each scan jumps to the next
-        higher cell, so the position goes 1 -> 2 -> 4; the third scan is already
-        at the top cell and submits nothing. Sign-based net/count never move on a
-        merged fill, so the cap guard never blocks (nothing is already at a cap).
+        One-shot rule (max_lots=4 → target 4): the first scan tops the position
+        straight to 4 (1 -> 4, +3); any later scan is already at target and
+        submits nothing. Sign-based net/count never move on a merged fill, so the
+        cap guard never blocks (nothing is already at a cap).
         """
         broker = _Broker([_trade(1, "EUR_JPY", 1)], fill_mode="merge")
         orders = []
         guards = []
-        for _scan in range(3):  # grid (1,2,4): 1 -> 2 -> 4 -> (top)
+        for _scan in range(3):  # one-shot: 1 -> 4 -> (at target) -> (at target)
             core, rec, _, _ = self._drive(
                 None, broker=broker, mode="enforce",
                 cross_net_cap=2, max_open_positions=8,
             )
             orders += core.orders
             guards += rec.records("MC_TOPUP_CAP_GUARD")
-        # grid jumps: 1->2 (+1), 2->4 (+2); already at 4 → no order.
-        self.assertEqual([o["units"] for o in orders], [1, 2])
-        self.assertEqual([o["action"] for o in orders], ["BUY", "BUY"])
-        # No rung was ever blocked, and the runtime count never grew (merged).
+        # one-shot: 1->4 (+3); already at 4 on later scans → no order.
+        self.assertEqual([o["units"] for o in orders], [3])
+        self.assertEqual([o["action"] for o in orders], ["BUY"])
+        # No target was ever blocked, and the runtime count never grew (merged).
         self.assertTrue(guards)
         self.assertTrue(all(not g["would_block"] for g in guards))
         self.assertEqual({g["runtime_count"] for g in guards}, {1})
