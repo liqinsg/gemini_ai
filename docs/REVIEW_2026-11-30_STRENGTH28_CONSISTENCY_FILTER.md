@@ -238,3 +238,15 @@ v3.1「每轮固定 +1」在运行周期较短时会**逐轮迅速堆满**（首
 - **路线 A 已采纳**（Owner 定）：以**服务器为准**。OANDA 开仓在下单层面**不并单**（trades 端点逐单分离；只有 positions 端点才合并），故补仓单的 `tu=` comment 持久可读。读取端与现有 `feu=` 同一机制（`trades.OpenTrades` → 逐单 comment）。
 - 两个门槛同时生效：持仓门槛管"首仓够不够老"（等效于首次补仓的最短等待），冷却门槛管"两次补仓之间的节奏"。任一未满 → 不加仓。
 
+### 11.7 OANDA netting 语义补充（FIFO）
+- **开仓不并单**：同向补仓下单会**新建一条独立 trade**（自带 `tu=`/`openTime`/comment），不会合并进已有 trade —— 这是路线 A 成立的根本。
+- **反向/部分平仓按 FIFO 先减最老的 trade**（netting 账户语义）。对本功能两处门槛的影响，均朝**更不激进（失败安全）**方向：
+
+| 门槛 | 取值 | 受 FIFO 影响 | 方向 |
+|---|---|---|---|
+| 持仓年龄 | 该 pair **最早** trade 的 `openTime` | 最老单被部分平掉 → `open_dt` 前移、年龄变"年轻" | 保守（变年轻 → 不加仓，不误补） |
+| 补仓冷却 | 各 trade 里 **最大** `tu=` | 补仓单最新，FIFO 先吃最老的**首仓**，`tu=` 最后才动 | 稳健（冷却不会被误清） |
+
+- 补仓方向恒与持仓**同向**（反向直接 `Opposite direction exists — SKIP`），不会触发 FIFO 反手。
+- `Trade ID ≠ Order ID`：本功能用 comment tag（`tu=`）而非 tradeID，不受影响；写入的正是 `clientExtensions.comment`，可原样读回。
+
