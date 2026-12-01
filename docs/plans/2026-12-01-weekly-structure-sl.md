@@ -1,6 +1,6 @@
 # 按周线（W）结构高低点设置止损 · 设计（中长线趋势）
 
-> Status: **DESIGN ONLY（先评审，后改码）**
+> Status: **IMPLEMENTED（沙盘分支，未合并 / 未部署线上）** — 见 §11
 > Date: 2026-12-01
 > Branch: `feature/mc-algo-realign`（与另一台服务器上运行的线隔离）
 > Scope: 消费者侧止损口径（本仓库 gemini_ai）。生产者 MC **不在**本轮改动范围。
@@ -94,7 +94,7 @@
 
 ## 4. 止损算法（提案）
 
-记 `entry` = 实时成交价；`A` = ATR（框架见 §5.2）；`W_low` = 周线摆动低；`W_high` = 周线摆动高。
+记 `entry` = 实时成交价；`A` = **W-ATR**（框架见 §5.2）；`W_low`/`W_high` = **近 N 周最低/最高**（D1）。
 
 ```
 BUY :  anchor = W_low        ; SELL :  anchor = W_high
@@ -103,11 +103,11 @@ raw    = |entry − anchor| + buffer
 # 护栏：只设「最近」下限，不设上限（D2=W）
 if raw < FLOOR_ATR_MULT × A :  raw = FLOOR_ATR_MULT × A     # 太近 → 放宽到噪音之外
 SL = entry ∓ raw
-sl_reference = "W{'Swing Low'|'Swing High'} +buf"
+sl_reference = "W{N}wLow +buf" / "W{N}wHigh +buf"
 ```
 
 要点：
-- `anchor` 由方向决定（多/空各取对的周线极值），**结构驱动**。
+- `anchor` 由方向决定（多/空各取对的近 N 周极值），**结构驱动**。取值口径见 §7 D1（Donchian 极值，非 `weekly_levels` 的浅分形摆动）。
 - `buffer` 只是把止损放在结构之外一点点（含点差），值被 `MIN_SL_BUFFER_PIPS` 夹住 → ATR 影响有界。
 - `floor` 处理「价格贴着周线低点进场」→ 避免 SL 贴价被噪音扫（**ATR 唯一保留的止损职责**）。
 - **不设上限**：结构太远 → 交给 §6 风险封顶缩手数（D2=W）。
@@ -136,24 +136,26 @@ W 结构 SL 天然带一个「趋势失效」定义：**周线收盘跌破该 W 
 `ENABLE_ATR_SLTP=True` 分支里的 `sl_distance = atr × mult` / `tp = sl_distance × 6R` **直接换成** §4 的周线结构算法。
 线上隔离靠**分支**（本分支不合并不部署），不靠开关。
 
-### 5.2 新参数（草案）
-| 参数 | 含义 | 默认 |
+### 5.2 新参数（[config_bot_v3.py L170-L177](file:///home/ubuntu/projects/gemini_ai/config_bot_v3.py#L170-L177)，已落地）
+| 参数 | 含义 | 值 |
 |---|---|---|
-| `W_SWING_WINDOW` | 周线分形摆动窗口 | 2（沿用现取数） |
-| `W_LOOKBACK` | 周线回看根数 | 52（沿用现取数） |
-| `ATR_BUFFER_FRAC` | buffer 中 ATR 占比 | 0.25 |
-| `MIN_SL_BUFFER_PIPS` | buffer 下限（含点差） | 待定 |
+| `W_ANCHOR_LOOKBACK_WEEKS` | 锚点窗口：近 N 周极值（D1） | 13（待 Shadow 校准） |
+| `W_ATR_PERIOD` | 周线 ATR 周期（buffer/floor 用，同框架） | 14 |
+| `W_ATR_HISTORY_LOOKBACK` | 周线 ATR 历史回看 | 50 |
+| `ATR_BUFFER_FRAC` | buffer 中 W-ATR 占比 | 0.25 |
+| `MIN_SL_BUFFER_PIPS` | buffer 下限（含点差） | 20 |
 | `FLOOR_ATR_MULT` | 最近护栏（min-distance floor） | 1.0 |
-| `TP_MODE` | `"weekly_level"`（D4 已定） | `"weekly_level"` |
-| `MIN_RR` | 最小盈亏比 | 1.0 |
-| `RISK_BUDGET` | 单笔风险预算（§6 前置依赖） | 待定（按账户风险 %） |
+| `TP_MODE` | `"weekly_level"`（D4） | `"weekly_level"` |
+| `W_ENFORCE_MIN_RR` | W 模式强制 R:R ≥ `MIN_RR`（D2 无上限的必要护栏） | True |
 
 > 无 `CAP_ATR_MULT`（D2=W 不设上限）。
-> ATR 框架：结构用 W 时护栏可用 **W-ATR** 以保持同框架；`get_atr_with_volatility_context` 目前写死 `"D"`，需支持传入框架（小改）。
+> ATR 框架：结构与护栏统一用 **W-ATR**；`get_atr_with_volatility_context` 已新增 `granularity` 参数（旧调用不含该参数仍走 `"D"`，向后兼容）。
+> `RISK_BUDGET`（§6 前置）在 [utils/risk_budget.py](file:///home/ubuntu/projects/gemini_ai/utils/risk_budget.py) 已实现，影子默认关（`RISK_BUDGET_APPLY_UNITS`）。
 
-### 5.3 接线点
-- [custom_strategy_v3.py L858-L946](file:///home/ubuntu/projects/gemini_ai/custom_strategy_v3.py#L858-L946)：把 ATR 分支的 `sl/tp/sl_reference/target_type` 计算替换为 §4 周线结构算法（不再分派）。
-- 复用已取的 `weekly_levels`（L830-L832）→ **零新增取数**。
+### 5.3 接线点（已落地）
+- [custom_strategy_v3.py L411-L470](file:///home/ubuntu/projects/gemini_ai/custom_strategy_v3.py#L411-L470)：新增纯函数 `_compute_weekly_structure_sltp`（无 broker/candle 依赖，便于单测）。
+- [custom_strategy_v3.py L949-L1025](file:///home/ubuntu/projects/gemini_ai/custom_strategy_v3.py#L949-L1025)：`ENABLE_ATR_SLTP=True` 主体**直接替换**为 W 结构算法（`get_weekly_extremes` + W-ATR + 纯函数）；尾部 6R 尾仓改写由 `_weekly_mode` gate 跳过（L1086-L1110）。
+- 复用已取的 `weekly_levels`（L830-L832）作 TP 与 macro 过滤 → **零新增取数**（仅新增一次 W 极值取数 + 一次 W-ATR 取数）。
 
 ---
 
@@ -171,21 +173,26 @@ W 结构 SL 变宽 → 必须缩手数，否则单笔风险金额放大。建议
 
 | # | 议题 | 裁定 | 备注 |
 |---|---|---|---|
-| D1 | 止损锚点 | **(未定 · 待 owner)** | 文档默认取「最近周线分形摆动 `weekly_levels`」（零新增取数）；如需更强结构（近 N 周最低/最高）请指出 |
+| D1 | 止损锚点 | **近 N 周最低/最高**（Donchian 极值） | → 新增 `get_weekly_extremes(pair, weeks=W_ANCHOR_LOOKBACK_WEEKS)`；**非** `weekly_levels` 的浅分形摆动 |
 | D2 | 结构太远 | **不设上限，只靠风险封顶缩手数** | → §4.1、§6；`RISK_BUDGET` 为前置依赖 |
 | D3 | 落地范围 | **直接替换 ATR 分支** | → §5.1；不新增灰度开关，靠分支隔离线上 |
-| D4 | 止盈 | **顺势下一周线结构** | → §4.2 |
-| D5 | 结构失效主动出场 | **未定** | → §4.3 可选 |
+| D4 | 止盈 | **顺势下一周线结构** | → §4.2；尾部 6R 尾仓改写由 `_weekly_mode` gate 跳过 |
+| D5 | 结构失效主动出场 | **暂不做** | → §4.3 现阶段不做；W 结构 SL 已天然带「趋势失效」语义 |
 
-> 关于「ATR 完全删掉」：已在 §2.1 给出保留建议（floor + buffer + min-vol 过滤），请 owner 一并确认。
+> 关于「ATR 完全删掉」：已在 §2.1 给出保留建议（floor + buffer + min-vol 过滤），owner 已确认**保留 ATR 做 floor+buffer**，`ENABLE_ATR_MIN_FILTER` 不动。
 
 ---
 
-## 8. 验收与测试（改码时执行）
+## 8. 验收与测试
 
-- 单测：给定 `entry + weekly_levels + ATR` → 断言 SL 落点、buffer、floor 行为、R:R skip、`sl_reference` 文案。
-- Shadow：并行记录「旧 ATR-SL」vs「新 W-SL」的距离与后续被扫率，用真实数据校准 §5.2 参数（不改线上）。
-- 回归：`tests/test_mc_min_position.py`、`test_stage2b_topup_cap_guard.py` 等相关集不回归。
+- **单测（已执行）**：[tests/test_weekly_structure_sltp.py](file:///home/ubuntu/projects/gemini_ai/tests/test_weekly_structure_sltp.py) —
+  给定 `entry + w_low/w_high + W-ATR` → 断言 SL 落点、buffer、floor 行为、R:R skip、`sl_reference` 文案、
+  `get_weekly_extremes` 窗口 min/max。**10/10 通过。** 用 `object.__new__` 构造，无 broker/candle。
+- **回归（已执行）**：[test_atr_min_filter](file:///home/ubuntu/projects/gemini_ai/tests/test_atr_min_filter.py)、
+  [test_router_shadow_bridge](file:///home/ubuntu/projects/gemini_ai/tests/test_router_shadow_bridge.py)、
+  [test_custom_strategy](file:///home/ubuntu/projects/gemini_ai/tests/test_custom_strategy.py) 共 **34 通过**。
+  `test_custom_strategy_instrumentation.py` 的 5 个失败经 `git stash` 证实为**改动前既有失败**（针对 v1、strength-gap 阈值），与本改动无关。
+- **Shadow（待办）**：并行记录「旧 ATR-SL」vs「新 W-SL」的距离与后续被扫率，用真实数据校准 §5.2 参数（不改线上）。
 
 ---
 
@@ -202,3 +209,27 @@ W 结构 SL 变宽 → 必须缩手数，否则单笔风险金额放大。建议
 - 承接 [About_TPSL.md](file:///home/ubuntu/projects/gemini_ai/docs/About_TPSL.md)（owner 已问「中长线应该是周线？」并预警风险封顶）。
 - 与 [2026-12-01-mc-algo-realign.md](file:///home/ubuntu/projects/gemini_ai/docs/plans/2026-12-01-mc-algo-realign.md) 同分支、同主题族：那边对齐**方向/仓位语义**，这里对齐**止损语义**。
 - 复用 [prob_zone_sizing.compute_weekly_structure_plan](file:///home/ubuntu/projects/gemini_ai/utils/prob_zone_sizing.py#L414-L479) 的周线口径。
+
+---
+
+## 11. 实现状态（2026-12-01 落地）
+
+分支 `feature/mc-algo-realign`（仅沙盘）。改动文件：
+
+| 文件 | 改动 |
+|---|---|
+| [utils/find_support_resistence.py](file:///home/ubuntu/projects/gemini_ai/utils/find_support_resistence.py) | 新增 `get_weekly_extremes(instrument, weeks)`（Donchian 极值，D1） |
+| [utils/__init__.py](file:///home/ubuntu/projects/gemini_ai/utils/__init__.py) | 导出 `get_weekly_extremes` |
+| [utils/strategy_helpers.py](file:///home/ubuntu/projects/gemini_ai/utils/strategy_helpers.py) | `get_atr_with_volatility_context` 新增 `granularity="D"`（向后兼容） |
+| [config_bot_v3.py](file:///home/ubuntu/projects/gemini_ai/config_bot_v3.py) | 新增 §5.2 参数（L170-L177） |
+| [custom_strategy_v3.py](file:///home/ubuntu/projects/gemini_ai/custom_strategy_v3.py) | 新增 `_compute_weekly_structure_sltp` + 类属性；**直接替换** `ENABLE_ATR_SLTP` 主体；`_weekly_mode` gate 跳过 6R 尾仓 |
+| [tests/test_weekly_structure_sltp.py](file:///home/ubuntu/projects/gemini_ai/tests/test_weekly_structure_sltp.py) | 新增 10 个单测 |
+
+**遗留**：
+1. §5.2 参数待 Shadow 校准（尤其 `W_ANCHOR_LOOKBACK_WEEKS`）。
+2. **D2 前置**：单笔风险封顶（§6）— [utils/risk_budget.py](file:///home/ubuntu/projects/gemini_ai/utils/risk_budget.py) 已实现（P3 Doc A 纯计算模块），
+   [scheduled_runner_v3.py L5412-L5447](file:///home/ubuntu/projects/gemini_ai/scheduled_runner_v3.py#L5412-L5447) 为影子接线点（`RISK_BUDGET_APPLY_UNITS` 默认 False），
+   尚需暴露真实 `existing_risk_amount` 后方可启用。
+3. 信号 dict 的 `"atr"` 字段（[L1145](file:///home/ubuntu/projects/gemini_ai/custom_strategy_v3.py#L1145)）**保留 D-ATR**：
+   [router_shadow_bridge.py L81-L93](file:///home/ubuntu/projects/gemini_ai/router_shadow_bridge.py#L81-L93) 用它算 `space_score=(atr/entry)/CAP` 与 `cost_score`，
+   是组合分配的**波动性代理**、与 SL 锚无关；改传 W-ATR（约 5×）会饱和该分数，故**不改**。

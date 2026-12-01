@@ -107,9 +107,14 @@ def _atr_from_candles(candles: List[dict], period: int) -> Optional[float]:
 
 
 def get_atr_with_volatility_context(
-    instrument: str, period: int = 14, history_lookback: int = 50
+    instrument: str,
+    period: int = 14,
+    history_lookback: int = 50,
+    granularity: str = "D",
 ) -> Tuple[Optional[float], Optional[float]]:
-    candles = get_candles(instrument, "D", count=period + history_lookback + 5)
+    candles = get_candles(
+        instrument, granularity, count=period + history_lookback + 5
+    )
     if len(candles) < period + 2:
         return None, None
 

@@ -4,7 +4,7 @@ import os
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from utils.range_detector import is_sideways
-from utils import get_support_resistance
+from utils import get_support_resistance, get_weekly_extremes
 
 # from utils.signal_instrumentation import (
 #     classify_volatility,
@@ -264,6 +264,26 @@ class BaseCurrencyTrendStrategy(Strategy):
         )
         self.ATR_RR_MULTIPLE = getattr(_config, "ATR_RR_MULTIPLE", 6.0)
 
+        # --- Weekly-structure SL/TP (W-anchored, 2026-12-01) ---
+        # 锚点 = 近 N 周最低/最高；ATR 仅 buffer + min-distance floor（换锚不删）。
+        # 主源 config_bot_v3（v4 generic），config.py 为兼容回退。
+        self.W_ANCHOR_LOOKBACK_WEEKS = getattr(
+            _config_bot, "W_ANCHOR_LOOKBACK_WEEKS", 13
+        )
+        self.W_ATR_PERIOD = getattr(_config_bot, "W_ATR_PERIOD", 14)
+        self.W_ATR_HISTORY_LOOKBACK = getattr(
+            _config_bot, "W_ATR_HISTORY_LOOKBACK", 50
+        )
+        self.ATR_BUFFER_FRAC = getattr(_config_bot, "ATR_BUFFER_FRAC", 0.25)
+        self.MIN_SL_BUFFER_PIPS = getattr(
+            _config_bot,
+            "MIN_SL_BUFFER_PIPS",
+            getattr(_config, "SL_BUFFER_PIPS", 20),
+        )
+        self.FLOOR_ATR_MULT = getattr(_config_bot, "FLOOR_ATR_MULT", 1.0)
+        self.TP_MODE = getattr(_config_bot, "TP_MODE", "weekly_level")
+        self.W_ENFORCE_MIN_RR = getattr(_config_bot, "W_ENFORCE_MIN_RR", True)
+
         self.MIN_VALID_PAIRS = (
             min_valid_pairs_to_trade
             if min_valid_pairs_to_trade is not None
@@ -388,6 +408,77 @@ class BaseCurrencyTrendStrategy(Strategy):
             )
         return False
 
+    def _compute_weekly_structure_sltp(
+        self,
+        *,
+        direction: str,
+        entry: float,
+        w_low: float,
+        w_high: float,
+        w_atr: float,
+        weekly_support: float,
+        weekly_resistance: float,
+    ) -> dict | None:
+        """纯函数：按 W 结构高低点计算中长线 SL/TP（无 broker / candle 依赖）。
+
+        规则（docs/plans/2026-12-01-weekly-structure-sl.md §4）::
+
+            BUY :  anchor = 近 N 周最低 ; SELL : anchor = 近 N 周最高
+            buffer = max(MIN_SL_BUFFER_PIPS, ATR_BUFFER_FRAC × W-ATR)
+            raw    = |entry − anchor| + buffer
+            floor  = FLOOR_ATR_MULT × W-ATR          # 只设下限，不设上限（D2）
+            SL     = entry ∓ max(raw, floor)
+            TP     = 顺势下一周线结构 ∓ FRONT_RUN_PIPS（D4）
+
+        返回 dict（entry/sl/tp/sl_distance/rr/anchor/buffer/sl_reference/
+        target_type）；结构或 R:R 不合法时返回 None（调用方 continue）。
+        """
+        _dir = str(direction).upper()
+        if _dir not in ("BUY", "SELL"):
+            return None
+        _decimals = 5 if self.pip < 0.001 else 3
+        buffer = max(self.MIN_SL_BUFFER_PIPS * self.pip, self.ATR_BUFFER_FRAC * w_atr)
+        anchor = float(w_low) if _dir == "BUY" else float(w_high)
+        raw = abs(entry - anchor) + buffer
+        floor = self.FLOOR_ATR_MULT * w_atr
+        if raw < floor:  # 太近 → 放宽到噪音之外（min-distance floor）
+            raw = floor
+        if _dir == "BUY":
+            sl = round(entry - raw, _decimals)
+            tp = round(
+                float(weekly_resistance) - self.FRONT_RUN_PIPS * self.pip, _decimals
+            )
+            if sl >= entry or tp <= entry:
+                return None
+            sl_reference = f"W{self.W_ANCHOR_LOOKBACK_WEEKS}wLow +buf"
+            target_type = "Weekly Resistance"
+        else:
+            sl = round(entry + raw, _decimals)
+            tp = round(
+                float(weekly_support) + self.FRONT_RUN_PIPS * self.pip, _decimals
+            )
+            if sl <= entry or tp >= entry:
+                return None
+            sl_reference = f"W{self.W_ANCHOR_LOOKBACK_WEEKS}wHigh +buf"
+            target_type = "Weekly Support"
+        risk = abs(entry - sl)
+        if risk <= 0:
+            return None
+        reward = abs(tp - entry)
+        rr = reward / risk
+        if self.W_ENFORCE_MIN_RR and rr < self.MIN_RR:
+            return None
+        return {
+            "entry": entry,
+            "sl": sl,
+            "tp": tp,
+            "sl_distance": risk,
+            "rr": rr,
+            "anchor": anchor,
+            "buffer": buffer,
+            "sl_reference": sl_reference,
+            "target_type": target_type,
+        }
 
     # -------------------------------------------------------
     # Group strength rank — base_ccy vs quote_ccy
@@ -855,70 +946,65 @@ class BaseCurrencyTrendStrategy(Strategy):
                 ):
                     continue
 
+            _weekly_mode = False
             if ENABLE_ATR_SLTP:
-                if atr is None or atr <= 0:
-                    print("    → Skip: ATR unavailable")
-                    _skip_reasons["atr_unavailable"] += 1
+                # 2026-12-01 W-structure SL/TP — 直接替换 ATR-锚定 主体（D3）。
+                # 锚点 = 近 N 周最低/最高（结构）；ATR 仅作 buffer + min-distance
+                # floor（换锚不删）；TP = 顺势下一周线结构（D4）；不设上限（D2）。
+                weekly_extremes = get_weekly_extremes(
+                    pair, weeks=self.W_ANCHOR_LOOKBACK_WEEKS
+                )
+                w_low = weekly_extremes.get("low")
+                w_high = weekly_extremes.get("high")
+                if w_low is None or w_high is None:
+                    print("    → Skip: weekly extremes unavailable")
+                    _skip_reasons["missing_weekly_extremes"] = (
+                        _skip_reasons.get("missing_weekly_extremes", 0) + 1
+                    )
                     continue
 
-                sl_multiplier = (
-                    self.ATR_SL_MULTIPLIER_HIGH_VOL
-                    if (z_score or 0) > 1
-                    else (
-                        self.ATR_SL_MULTIPLIER_LOW_VOL
-                        if (z_score or 0) < -1
-                        else self.ATR_SL_MULTIPLIER_NORMAL
-                    )
+                w_atr, _ = get_atr_with_volatility_context(
+                    pair,
+                    self.W_ATR_PERIOD,
+                    self.W_ATR_HISTORY_LOOKBACK,
+                    granularity="W",
                 )
-                # Part 5.4 — Anti-whipsaw SL guard for STRONG_MOMENTUM.
-                # LOW_VOL (z_score < -1) would normally *tighten* SL to 1.8× ATR
-                # (~0.82× of the 2.2 baseline).  During STRONG_MOMENTUM this
-                # gets hit by whipsaws and the position gets self-swept out of
-                # a strong trend early.  Force floor = NORMAL multiplier so
-                # STRONG_MOMENTUM positions never get a tighter SL than the
-                # default baseline; print an explicit banner for audit.
-                if is_override:
-                    _ovr_t = str(info.get("override_type") or "").upper()
-                else:
-                    _ovr_t = ""
-                if self.mc_regime == "STRONG_MOMENTUM":
-                    _before = sl_multiplier
-                    sl_multiplier = max(
-                        sl_multiplier, self.ATR_SL_MULTIPLIER_NORMAL
+                if w_atr is None or w_atr <= 0:
+                    print("    → Skip: W-ATR unavailable")
+                    _skip_reasons["w_atr_unavailable"] = (
+                        _skip_reasons.get("w_atr_unavailable", 0) + 1
                     )
-                    if abs(sl_multiplier - _before) > 1e-6:
-                        print(
-                            f"    [SL ADJUST] STRONG_MOMENTUM → no tighten "
-                            f"(anti-whipsaw): mult {_before:.2f}→{sl_multiplier:.2f}"
-                        )
-                    else:
-                        print(
-                            f"    [SL ADJUST] STRONG_MOMENTUM → baseline already OK: "
-                            f"mult={sl_multiplier:.2f}"
-                        )
-                # Note: TYPE-B CONSENSUS OVERRIDE *also* goes through the
-                # z-score path above; TYPE-A DOMINANT gets same guard.  No
-                # special privilege beyond STRONG_MOMENTUM gate already set.
-                sl_distance = atr * sl_multiplier
-                tp_distance = sl_distance * self.ATR_RR_MULTIPLE
+                    continue
 
                 _decimals = 5 if self.pip < 0.001 else 3
-
-                entry, sl, tp = (
-                    (
-                        prices["ask"],
-                        round(prices["ask"] - sl_distance, _decimals),
-                        round(prices["ask"] + tp_distance, _decimals),
-                    )
-                    if direction == "BUY"
-                    else (
-                        prices["bid"],
-                        round(prices["bid"] + sl_distance, _decimals),
-                        round(prices["bid"] - tp_distance, _decimals),
-                    )
+                plan = self._compute_weekly_structure_sltp(
+                    direction=direction,
+                    entry=(prices["ask"] if direction == "BUY" else prices["bid"]),
+                    w_low=w_low,
+                    w_high=w_high,
+                    w_atr=w_atr,
+                    weekly_support=weekly_levels["support"],
+                    weekly_resistance=weekly_levels["resistance"],
                 )
-                sl_reference = f"ATR x{sl_multiplier}"
-                target_type = f"ATR x{sl_multiplier * self.ATR_RR_MULTIPLE:.2f}"
+                if plan is None:
+                    print("    → Skip: invalid W-structure SL/TP (structure/R:R)")
+                    _skip_reasons["invalid_w_sltp"] = (
+                        _skip_reasons.get("invalid_w_sltp", 0) + 1
+                    )
+                    continue
+
+                entry = plan["entry"]
+                sl = plan["sl"]
+                tp = plan["tp"]
+                sl_reference = plan["sl_reference"]
+                target_type = plan["target_type"]
+                _weekly_mode = True
+                print(
+                    f"    [W-SL] {direction} anchor={plan['anchor']:.{_decimals}f} "
+                    f"buffer={plan['buffer']:.{_decimals}f} "
+                    f"risk={plan['sl_distance'] / self.pip:.1f}pips "
+                    f"R:R={plan['rr']:.2f}"
+                )
 
                 if (
                     ENABLE_MACRO_PROTECTION
@@ -936,13 +1022,6 @@ class BaseCurrencyTrendStrategy(Strategy):
                     < weekly_levels["support"] + self.MACRO_PROTECTION_PIPS * self.pip
                 ):
                     print("    → Skip: too close to weekly support")
-                    continue
-
-                if direction == "BUY" and (tp <= entry or sl >= entry):
-                    print("    → Skip: invalid SL/TP")
-                    continue
-                if direction == "SELL" and (tp >= entry or sl <= entry):
-                    print("    → Skip: invalid SL/TP")
                     continue
             else:
                 entry = prices["ask"] if direction == "BUY" else prices["bid"]
@@ -1005,34 +1084,39 @@ class BaseCurrencyTrendStrategy(Strategy):
                     sl_reference = "Daily Resistance"
 
             # Tail-target rule: fixed 6R, independent of daily/weekly pivot targets.
+            # W 结构模式（D4）已用「顺势下一周线结构」定 TP，跳过 6R 尾仓改写。
             risk = abs(entry - sl)
-            six_r_tp = round(
-                entry + risk * self.ATR_RR_MULTIPLE
-                if direction == "BUY"
-                else entry - risk * self.ATR_RR_MULTIPLE,
-                _decimals,
-            )
-            if direction == "BUY":
-                resistance = weekly_levels.get("resistance")
-                if resistance is not None and resistance > entry:
-                    constrained_tp = resistance - self.FRONT_RUN_PIPS * self.pip
-                    tp = round(min(six_r_tp, constrained_tp), _decimals)
+            if not _weekly_mode:
+                six_r_tp = round(
+                    entry + risk * self.ATR_RR_MULTIPLE
+                    if direction == "BUY"
+                    else entry - risk * self.ATR_RR_MULTIPLE,
+                    _decimals,
+                )
+                if direction == "BUY":
+                    resistance = weekly_levels.get("resistance")
+                    if resistance is not None and resistance > entry:
+                        constrained_tp = resistance - self.FRONT_RUN_PIPS * self.pip
+                        tp = round(min(six_r_tp, constrained_tp), _decimals)
+                    else:
+                        tp = six_r_tp
                 else:
-                    tp = six_r_tp
-            else:
-                support = weekly_levels.get("support")
-                if support is not None and support < entry:
-                    constrained_tp = support + self.FRONT_RUN_PIPS * self.pip
-                    tp = round(max(six_r_tp, constrained_tp), _decimals)
-                else:
-                    tp = six_r_tp
-            target_type = f"Fixed 6R/W-constrained tail target ({self.ATR_RR_MULTIPLE:.1f}R)"
+                    support = weekly_levels.get("support")
+                    if support is not None and support < entry:
+                        constrained_tp = support + self.FRONT_RUN_PIPS * self.pip
+                        tp = round(max(six_r_tp, constrained_tp), _decimals)
+                    else:
+                        tp = six_r_tp
+                target_type = f"Fixed 6R/W-constrained tail target ({self.ATR_RR_MULTIPLE:.1f}R)"
             reward = abs(tp - entry)
             rr = reward / risk if risk > 0 else 0.0
-            if self.ENABLE_MIN_RR_GATE and rr < self.MIN_RR:
+            _rr_gate = (
+                self.W_ENFORCE_MIN_RR if _weekly_mode else self.ENABLE_MIN_RR_GATE
+            )
+            if _rr_gate and rr < self.MIN_RR:
                 print(f"    → Skip: R:R {rr:.2f} below {self.MIN_RR}")
                 continue
-            if not self.ENABLE_MIN_RR_GATE:
+            if not _rr_gate:
                 print(
                     f"    → R:R gate OFF | R:R {rr:.2f} recorded (not blocking)"
                 )

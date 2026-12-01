@@ -163,6 +163,19 @@ ATR_SL_MULTIPLIER_HIGH_VOL = 2.8
 ATR_SL_MULTIPLIER_LOW_VOL = 1.8
 ATR_RR_MULTIPLE = 6.0
 
+# --- Weekly-structure SL/TP (W-anchored; 2026-12-01 替换 ATR 锚定 SL/TP) ---
+# 锚点 = 近 N 周最低/最高；ATR 仅作 buffer + min-distance floor（换锚不删）；
+# TP = 顺势下一周线结构；不设上限（D2），风险由 RISK_BUDGET 手数封顶兜底。
+# 详见 docs/plans/2026-12-01-weekly-structure-sl.md
+W_ANCHOR_LOOKBACK_WEEKS = 13  # 近 N 周（Donchian 锚点窗口）— 待 Shadow 校准
+W_ATR_PERIOD = 14             # 周线 ATR 周期（buffer/floor 用，保持同框架）
+W_ATR_HISTORY_LOOKBACK = 50
+ATR_BUFFER_FRAC = 0.25        # buffer = max(MIN_SL_BUFFER_PIPS, frac × W-ATR)
+MIN_SL_BUFFER_PIPS = 20       # buffer 下限（含点差）
+FLOOR_ATR_MULT = 1.0          # min-distance floor = mult × W-ATR（只设下限）
+TP_MODE = "weekly_level"      # 顺势下一周线结构（D4）
+W_ENFORCE_MIN_RR = True       # W 结构模式强制 R:R ≥ MIN_RR（D2 无上限的必要护栏）
+
 # --- ATR minimum volatility filter ---
 ATR_MIN_PIPS = 6.0
 ATR_MIN_RELATIVE_PCT = 0.045
