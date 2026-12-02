@@ -947,6 +947,9 @@ if _run_env_path.exists():
         "CROSS_MAX_NET_PER_CCY",  # Per-ccy net exposure cap
         "WEAK_EXIT_ENABLED",  # weak-exit 软开关（无条件生效）
         "ROUTER_SHADOW",  # Step 3a: 只读 Router 影子的 run.env 软开关（默认 off）
+        "MIN_POSITION_HOLD_MIN",  # MC-TOPUP 最小持仓时长（分钟，未满不加仓）
+        "MC_TOPUP_COOLDOWN_MIN",  # MC-TOPUP 补仓冷却（分钟，距上次补仓未满不加仓）
+        "MC_TOPUP_SPLIT_RATIOS",  # MC-TOPUP 网格分割比例（逗号分隔，相对 _EFFECTIVE_LOTS）
     }
     _candidates |= {
         "TRADE_JPY",
@@ -2944,16 +2947,26 @@ OVERRIDE_MAX_OPEN = _env_or_config("OVERRIDE_MAX_OPEN", 0, value_type=int)
 _IS_LIVE = os.environ.get("OANDA_ENV", "practice").lower() in ("live", "real")
 _MAX_OPEN_POSITIONS = getattr(_config_bot, "MC_MAX_POSITIONS_NEUTRAL", 2)
 
-# ---- MC REGIME → 最小仓位 / 阶梯补仓（run.env 软开关, 无条件生效）--------
-# MIN_LOT_STRONG_ENABLED=true  → 启用（新开仓 regime 分档 + 老仓逐轮 +1 级补仓）
+# ---- MC REGIME → 最小仓位 / 网格补仓（run.env 软开关, 无条件生效）--------
+# MIN_LOT_STRONG_ENABLED=true  → 启用新开仓 regime 分档和满足门槛的老仓网格补仓
 # MIN_LOT_STRONG_ENABLED=false → 整条规则休眠
-# 阶梯 Unit = 最小仓位 × (1, 2, 4, 8)；每轮只升一级，绝不一次倒满。
+# 老仓补仓还要求本轮有同 pair、同方向的有效策略信号；旧阶梯不再生效。
 _MC_MIN_POS_ENABLED = bool(
     _env_or_config("MIN_LOT_STRONG_ENABLED", False, value_type=bool)
 )
 # 最小单笔手数（live=1 / demo=×1000）——run_cycle() 里按当前环境重新解析。
 _MC_MIN_LOT = 1
 _MC_LOT_LADDER_MULT = (1, 2, 4, 8)
+
+# ---- MC-TOPUP 补仓网格 & 最小持仓门槛（run.env 软开关, 无条件生效）----------
+# MIN_POSITION_HOLD_MIN：老仓持仓未满该分钟数 → 不加仓（避免逐轮迅速堆满）。
+# MC_TOPUP_COOLDOWN_MIN：距该 pair 上次补仓不足该分钟数 → 不加仓（补仓冷却）。
+# MC_TOPUP_SPLIT_RATIOS：补仓网格分割比例（相对名义手数 _EFFECTIVE_LOTS，
+#   四舍五入取整 → 升序去重格子）。默认 0.125/0.25/0.5/1.0 → lots=10 得 (1,3,5,10)。
+# run_cycle() 里按 run.env > config_bot > 默认 重新解析。
+_MC_MIN_HOLD_MIN = 120
+_MC_TOPUP_COOLDOWN_MIN = 120
+_MC_TOPUP_SPLIT_RATIOS: tuple[float, ...] = (0.125, 0.25, 0.5, 1.0)
 
 # ---- MC-TOPUP cap guard mode（run.env 软开关；默认 off）--------------------
 # MC_TOPUP_CAP_GUARD=off|shadow|enforce
@@ -3069,6 +3082,99 @@ def _first_entry_units_fallback() -> int:
         return max(1, int(_env_or_config(key, default, value_type=int)))
     except Exception:
         return default
+
+
+def _resolve_min_hold_min() -> int:
+    """补仓最小持仓时长（分钟）：run.env MIN_POSITION_HOLD_MIN > config_bot > 120。
+
+    ≤0 = 关闭该门槛（允许立即补仓）。
+    """
+    try:
+        return max(0, int(_ee_int("MIN_POSITION_HOLD_MIN", 120)))
+    except Exception:
+        return 120
+
+
+def _resolve_topup_cooldown_min() -> int:
+    """补仓冷却时长（分钟）：run.env MC_TOPUP_COOLDOWN_MIN > config_bot > 120。
+
+    距该 pair 上次补仓（持仓 comment `tu=`）不足该时长 → 不加仓。≤0 = 关闭。
+    """
+    try:
+        return max(0, int(_ee_int("MC_TOPUP_COOLDOWN_MIN", 120)))
+    except Exception:
+        return 120
+
+
+def _resolve_topup_split_ratios() -> tuple[float, ...]:
+    """补仓网格分割比例（相对名义手数）：run.env > config_bot > 默认 (0.125,0.25,0.5,1.0)。
+
+    run.env 格式：逗号/分号分隔（如 ``0.125,0.25,0.5,1.0``）。合法值须 > 0；
+    个别非法值忽略，全部非法 → 回退 config_bot / 默认。
+    """
+    _default = (0.125, 0.25, 0.5, 1.0)
+    raw = _ENV_LOADED_KEYS.get("MC_TOPUP_SPLIT_RATIOS")
+    if raw is None:
+        raw = os.environ.get("MC_TOPUP_SPLIT_RATIOS")
+    if raw is not None and str(raw).strip() != "":
+        vals: list[float] = []
+        for p in str(raw).replace(";", ",").split(","):
+            p = p.strip()
+            if not p:
+                continue
+            try:
+                v = float(p)
+            except (TypeError, ValueError):
+                print(f"[CONFIG] WARNING: MC_TOPUP_SPLIT_RATIOS token {p!r} ignored (not a float)")
+                continue
+            if v > 0:
+                vals.append(v)
+            else:
+                print(f"[CONFIG] WARNING: MC_TOPUP_SPLIT_RATIOS token {p!r} ignored (must be > 0)")
+        if vals:
+            return tuple(vals)
+        print(
+            f"[CONFIG] WARNING: MC_TOPUP_SPLIT_RATIOS={raw!r} has no valid token — using default"
+        )
+    cfg_vals = getattr(_config_bot, "MC_TOPUP_SPLIT_RATIOS", _default)
+    try:
+        out = tuple(float(v) for v in cfg_vals if float(v) > 0)
+        return out or _default
+    except Exception:
+        return _default
+
+
+def _topup_grid_levels(lots: int, ratios) -> list[int]:
+    """补仓网格格子（升序去重）：``lots × 比例`` 四舍五入取整（half-up），至少 1。
+
+    以 lots=10、比例 (0.125,0.25,0.5,1.0) 为例 → (1,3,5,10)；lots=8 → (1,2,4,8)。
+    最高格恒等于 ``lots``（满格）。
+    """
+    try:
+        _lots = max(1, int(lots))
+    except Exception:
+        return []
+    levels: set[int] = {_lots}
+    for r in ratios or ():
+        try:
+            lvl = int(math.floor(_lots * float(r) + 0.5))  # 四舍五入（half-up）
+        except (TypeError, ValueError):
+            continue
+        if lvl >= 1:
+            levels.add(min(lvl, _lots))
+    return sorted(levels)
+
+
+def _next_grid_units(cur_units: int, lots: int, ratios) -> int | None:
+    """严格大于 ``cur_units`` 的下一格（网格跳格）；无更高格（已到满格）→ None。"""
+    try:
+        cur = int(cur_units)
+    except Exception:
+        return None
+    for lvl in _topup_grid_levels(lots, ratios):
+        if lvl > cur:
+            return lvl
+    return None
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -4699,7 +4805,9 @@ def _pick_global_basket(
     skipped_due_to_conflict = 0
     skipped_due_to_held = 0
     skipped_due_to_cap = 0
+    skipped_due_to_group_cap = 0
     skipped_due_to_override_open_cap = 0
+    selected_groups: set[str] = set()
     _accepted_override_count = 0
     _open_override_count = _count_open_override_trades() if OVERRIDE_MAX_OPEN > 0 else 0
 
@@ -4785,7 +4893,19 @@ def _pick_global_basket(
             skipped_due_to_cap += 1
             continue
 
+        _group_name = str(entry.get("group_name") or "")
+        if _group_name and _group_name in selected_groups:
+            print(
+                f"  {i+1}. {pair} {action} score={sig['strength_score']:+.4f} → "
+                f"[GROUP CAP {_group_name}] one entry already selected this cycle "
+                f"{_tag}{_mc_tag}"
+            )
+            skipped_due_to_group_cap += 1
+            continue
+
         basket.append(entry)
+        if _group_name:
+            selected_groups.add(_group_name)
         if _is_override:
             _accepted_override_count += 1
         for c, d in deltas.items():
@@ -4810,6 +4930,8 @@ def _pick_global_basket(
         _summary.append(f"oppose={skipped_due_to_conflict}")
     if skipped_due_to_cap:
         _summary.append(f"cap={skipped_due_to_cap}")
+    if skipped_due_to_group_cap:
+        _summary.append(f"group-cap={skipped_due_to_group_cap}")
     if skipped_due_to_override_open_cap:
         _summary.append(f"override-open-cap={skipped_due_to_override_open_cap}")
     if _accepted_override_count:
@@ -5718,17 +5840,24 @@ def _mc_min_position_topup_scan_v31(
     cross_net_cap: int | None = None,
     max_open_positions: int | None = None,
     cap_guard_mode: str = "off",
+    fresh_signals_by_pair: dict[str, dict] | None = None,
 ) -> None:
-    """MC regime 同向补仓（只针对老仓）—— **规则 v3.1**：
+    """MC regime 同向补仓（只针对老仓）—— **规则 = 一次到位（regime 档 × prob-zone）+ 双时间门槛**：
 
     • 每轮扫描本 runner 名下的 bot-owned 老仓（按 pair 聚合净持仓）。
     • 仅当 regime == STRONG_MOMENTUM 且 MC 方向概率与持仓方向一致时触发；
-      方向相反（反向持仓）→ 跳过。
-    • v3.1 增量：每轮固定 +1（MIN_LOT），单次增量不超过**首仓的 50%**
-      （首仓 50% 不足一个最小手时以"至少 +1"为准）；总量不超过名义手数
-      ``_EFFECTIVE_LOTS``。首仓基准 = 该对首次入场写入的 ``first_entry_units``，
-      读取不到 → 回退 ``LIVE_LOT_SIZE``。
-    • **与旧阶梯 (1,2,4,8) 互斥**：启用即 v3.1，旧阶梯不再被调用（仅保留函数）。
+      且本轮同 pair 必须有策略生成的同向有效信号；否则跳过。
+    • 新补仓单使用该有效信号重新计算出的 entry / SL / TP，不继承旧 trade 的保护价。
+    • **最小持仓门槛**：该 pair 最早开仓时间起的年龄 < ``MIN_POSITION_HOLD_MIN``
+      （默认 120 分钟）→ 不加仓（openTime 缺失亦不加，fail-safe）。每轮只判定一次。
+    • **补仓冷却门槛**：距该 pair 上次补仓（持仓 comment 里的 ``tu=<epoch>``，
+      OANDA 逐单分离不并单，故可持久）不足 ``MC_TOPUP_COOLDOWN_MIN``
+      （默认 120 分钟）→ 不加仓。补仓下单时写入 ``tu=<epoch>``。
+    • **一次到位**：目标手数 = regime 档位（``_regime_tier_units``）经 prob-zone
+      （``compute_prob_plan``，shrink-only）缩仓后取整，**与新开仓 sizing 一致**；
+      单笔补到目标（``add = target − 当前``），已在/超过目标 → 不加（不再逐格爬升）。
+    • ``first_entry_units``（该对首次入场写入）仅用于日志；缺失 → 回退 ``LIVE_LOT_SIZE``。
+    • **旧阶梯 (1,2,4,8) 与网格跳格均已取消**（仅保留函数，不再被调用）。
     • 受控绕过新开仓的幂等保护（ALREADY_HELD）——这是唯一被允许追加同向单的入口。
     • 关闭 MIN_LOT_STRONG_ENABLED 时整条规则休眠。
 
@@ -5749,8 +5878,13 @@ def _mc_min_position_topup_scan_v31(
 
     if not _MC_MIN_POS_ENABLED:
         return
-    # T4: 启用即采用补仓规则 v3.1；旧阶梯 (1,2,4,8) 自动跳过（log 标注模式）。
-    print("  [MC-TOPUP] rule=v31 (ladder 1/2/4/8 disabled)")
+    # T5: 一次到位（regime 档 × prob-zone）+ 双时间门槛 + 本轮有效同向策略信号；
+    # 旧阶梯 (1,2,4,8) 与网格跳格均已取消。
+    print(
+        f"  [MC-TOPUP] rule=one-shot (grid stepping disabled) | "
+        f"target=regime-tier×prob-zone max={int(_EFFECTIVE_LOTS)} "
+        f"hold≥{_MC_MIN_HOLD_MIN}min cooldown≥{_MC_TOPUP_COOLDOWN_MIN}min"
+    )
     try:
         open_trades = _all_open_trades_snapshot()
     except Exception as exc:
@@ -5767,22 +5901,28 @@ def _mc_min_position_topup_scan_v31(
         print(f"  [MC-TOPUP] 敞口视图 init 失败 → 中止本轮 scan（fail-closed）: {exc}")
         return
 
-    # 按 pair 聚合 eligible 净持仓，并记录 SL/TP 与原始策略 tag（与 cap 同范围）。
+    # 按 pair 聚合 eligible 净持仓与原始策略 tag（与 cap 同范围）。
     agg: Dict[str, Dict[str, Any]] = {}
     for t in _strategy_exposure(open_trades)[2]:
         instr = str(t.get("instrument") or "")
         cu = float(t.get("currentUnits", 0) or 0)
         rec = agg.setdefault(
             instr,
-            {"net": 0.0, "sl": None, "tp": None, "raw_tag": "", "first_entry_units": None},
+            {
+                "net": 0.0,
+                "raw_tag": "",
+                "first_entry_units": None,
+                "open_dt": None,
+                "last_topup_ts": None,
+            },
         )
         rec["net"] += cu
-        _sl_p = (t.get("stopLossOrder") or {}).get("price")
-        _tp_p = (t.get("takeProfitOrder") or {}).get("price")
-        if _sl_p is not None:
-            rec["sl"] = _sl_p
-        if _tp_p is not None:
-            rec["tp"] = _tp_p
+        # 最小持仓门槛：记录该 pair 最早的开仓时间（老仓年龄 = 由它判定）。
+        _ot_dt = _parse_oanda_openTime(t.get("openTime"))
+        if _ot_dt is not None and (
+            rec["open_dt"] is None or _ot_dt < rec["open_dt"]
+        ):
+            rec["open_dt"] = _ot_dt
         _ce = t.get("clientExtensions") or {}
         if not rec["raw_tag"]:
             _tag = str(_ce.get("tag") or "")
@@ -5799,6 +5939,16 @@ def _mc_min_position_topup_scan_v31(
                         rec["first_entry_units"] = _feu_i
                 except (TypeError, ValueError):
                     pass
+        # 补仓冷却：读历史补仓单 comment 里的 `tu=<epoch>`（路线 A：以服务器为准，
+        # OANDA 逐单分离不并单），取该 pair 最新的补仓时间，供「距上次补仓 ≥ N 分钟」。
+        _tu_raw = parse_strategy_comment(str(_ce.get("comment") or "")).get("tu")
+        if _tu_raw is not None:
+            try:
+                _tu_f = float(_tu_raw)
+                if rec["last_topup_ts"] is None or _tu_f > rec["last_topup_ts"]:
+                    rec["last_topup_ts"] = _tu_f
+            except (TypeError, ValueError):
+                pass
 
     if not agg:
         return
@@ -5833,10 +5983,38 @@ def _mc_min_position_topup_scan_v31(
             )
             continue
 
-        # ---- T4 Step 2: 补仓规则 v3.1（与旧阶梯 1/2/4/8 互斥）-------------
-        # 每轮固定 +1（MIN_LOT）；单次增量不超过首仓的 50%（首仓 50% 不足一个
-        # 最小手时以"至少 +1"为准）；总量不超过名义手数 _EFFECTIVE_LOTS。
-        # 首仓基准 = 该对首次入场写入的 first_entry_units；缺失 → 回退 LIVE_LOT_SIZE。
+        # 补仓必须由本轮策略的有效同向信号背书，保护价用当前信号重新计算。
+        _fresh_signal = (fresh_signals_by_pair or {}).get(instr)
+        if not isinstance(_fresh_signal, dict):
+            print(
+                f"  [MC-TOPUP] {instr}: no fresh strategy signal → SKIP"
+            )
+            continue
+        if str(_fresh_signal.get("action") or "").upper() != side:
+            print(
+                f"  [MC-TOPUP] {instr}: fresh strategy signal direction "
+                f"mismatch → SKIP"
+            )
+            continue
+        try:
+            _fresh_entry = float(_fresh_signal["entry"])
+            sl = float(_fresh_signal["stop_loss"])
+            tp = float(_fresh_signal["take_profit"])
+        except (KeyError, TypeError, ValueError):
+            print(f"  [MC-TOPUP] {instr}: fresh signal missing valid entry/SL/TP → SKIP")
+            continue
+        if not all(math.isfinite(v) and v > 0 for v in (_fresh_entry, sl, tp)):
+            print(f"  [MC-TOPUP] {instr}: fresh signal has invalid entry/SL/TP → SKIP")
+            continue
+        if (side == "BUY" and not sl < _fresh_entry < tp) or (
+            side == "SELL" and not tp < _fresh_entry < sl
+        ):
+            print(f"  [MC-TOPUP] {instr}: fresh signal SL/TP geometry invalid → SKIP")
+            continue
+
+        # ---- 一次到位：目标手数 = regime 档 → prob-zone 缩仓（与新开仓 sizing 一致）----
+        # 单笔补到目标；已在/超过目标 → 不加（不再逐格爬升）。
+        # 首仓基准 first_entry_units 仅用于日志（缺失 → 回退 LIVE_LOT_SIZE）。
         _feu = rec.get("first_entry_units")
         if _feu is None:
             _feu = _first_entry_units_fallback()
@@ -5845,33 +6023,94 @@ def _mc_min_position_topup_scan_v31(
                 f"fallback to LIVE_LOT_SIZE={_feu}"
             )
         _feu = int(_feu)
-        _cap_units = float(_feu) * 0.5            # 首仓 50% 上限
-        _add = max(1, int(_MC_MIN_LOT))           # 每次至少 +1
-        if _cap_units >= 1 and _add > _cap_units:
-            _add = int(_cap_units)                # 不超过首仓 50%
-        next_lvl = int(cur) + _add
-        add_units = _add
 
-        if next_lvl > int(_EFFECTIVE_LOTS):
+        # (1) 最小持仓门槛 —— 按该 pair 最早开仓时间计年龄（每轮只判一次）。
+        _open_dt = rec.get("open_dt")
+        _age_min = (
+            max(0.0, (datetime.now(timezone.utc) - _open_dt).total_seconds() / 60.0)
+            if _open_dt is not None
+            else None
+        )
+        if _MC_MIN_HOLD_MIN > 0 and (
+            _age_min is None or _age_min < float(_MC_MIN_HOLD_MIN)
+        ):
+            _age_txt = f"{_age_min:.0f}min" if _age_min is not None else "openTime-missing"
             print(
-                f"  [POSITION] At MAX_POSITIONS — cannot increment "
-                f"({instr}: {int(cur)}+{_add} > max={int(_EFFECTIVE_LOTS)})"
+                f"  [POSITION] Hold-time gate — SKIP "
+                f"({instr}: 持仓 {_age_txt} < MIN_POSITION_HOLD_MIN={_MC_MIN_HOLD_MIN}min → 不加仓)"
+            )
+            continue
+
+        # (1b) 补仓冷却门槛 —— 距该 pair 上次补仓（comment `tu=`）不足 N 分钟 → 不加仓。
+        _last_tu = rec.get("last_topup_ts")
+        if _MC_TOPUP_COOLDOWN_MIN > 0 and _last_tu is not None:
+            _since_min = max(
+                0.0, (datetime.now(timezone.utc).timestamp() - float(_last_tu)) / 60.0
+            )
+            if _since_min < float(_MC_TOPUP_COOLDOWN_MIN):
+                print(
+                    f"  [POSITION] Cooldown gate — SKIP "
+                    f"({instr}: 距上次补仓 {_since_min:.0f}min < "
+                    f"MC_TOPUP_COOLDOWN_MIN={_MC_TOPUP_COOLDOWN_MIN}min → 不加仓)"
+                )
+                continue
+
+        # (2) 目标手数：regime 档位作基，经 prob-zone shrink-only 缩仓后取整。
+        _tier = int(_regime_tier_units(regime, _MC_MIN_LOT, _EFFECTIVE_LOTS))
+        target = _tier
+        try:
+            _pz_cfg = getattr(_config, "PROB_ZONE_SIZING", None)
+            if isinstance(_pz_cfg, dict) and _pz_cfg.get("ENABLED"):
+                # 键修复: prob-zone 内部读 `MIN_LOT`，config 定义的是 MIN_LOT_LIVE/DEMO。
+                _pz_cfg = {
+                    **_pz_cfg,
+                    "MIN_LOT": _pz_cfg.get(
+                        "MIN_LOT_LIVE" if _IS_LIVE else "MIN_LOT_DEMO", 1
+                    ),
+                }
+                _pz_rec = _PROB_INDEX.get(_to_mc_key(instr)) if _PROB_INDEX else None
+                _pz_plan = _compute_prob_plan(
+                    _pz_rec, side, _pz_cfg, _tier, regime=regime
+                )
+                if _pz_plan.get("skip"):
+                    print(
+                        f"  [MC-TOPUP] {instr}: prob-zone SKIP "
+                        f"({_pz_plan.get('reason')}) → 不补仓"
+                    )
+                    continue
+                print(f"  [LOTS/PROB] {_format_prob_audit(instr, side, _pz_plan)}")
+                if _pz_cfg.get("SHADOW"):
+                    _log_sizing_shadow(
+                        {
+                            "pair": instr,
+                            "direction": side,
+                            "applied": True,
+                            "source": "MC-TOPUP",
+                            **_pz_plan,
+                        }
+                    )
+                target = int(_pz_plan["size_units"])
+        except Exception as _pz_exc:
+            print(
+                f"  [MC-TOPUP] {instr}: prob-zone sizing skipped (non-fatal): {_pz_exc}"
+            )
+        _lot_floor = max(1, min(int(_MC_MIN_LOT), int(_EFFECTIVE_LOTS)))
+        target = max(_lot_floor, min(int(target), int(_EFFECTIVE_LOTS)))
+        add_units = target - int(cur)
+        if add_units <= 0:
+            print(
+                f"  [POSITION] At target — cannot increment "
+                f"({instr}: {int(cur)} 已达目标 {target} 手 | tier={_tier} → 不加仓)"
             )
             continue
 
         print(
-            f"  [POSITION] Same-direction exists → +1 unit added "
-            f"(first={_feu}, cap={_cap_units})"
+            f"  [POSITION] Same-direction exists → one-shot to target +{add_units} "
+            f"({int(cur)}→{target} | tier={_tier} first={_feu})"
         )
 
-        sl = rec.get("sl")
-        tp = rec.get("tp")
-        if sl is None or tp is None:
-            print(f"  [MC-TOPUP] {instr}: 缺 SL/TP → 跳过（fail-safe）")
-            continue
-
         # ---- Stage 2b: cap guard ------------------------------------------
-        # 位置：全部资格检查（regime / 方向 / ladder / SL·TP）之后、dry-run/下单
+        # 位置：全部资格检查（regime / 方向 / target / SL·TP）之后、dry-run/下单
         # 决策之前 —— 仅对真正会提交的候选评估，避免误导性 block 日志。
         _signed_units = add_units if side == "BUY" else -add_units
         if _guard_active and _shadow_eval_alive:
@@ -5902,8 +6141,8 @@ def _mc_min_position_topup_scan_v31(
                     "mode": _guard,
                     "instrument": instr,
                     "side": side,
-                    "rung_from": int(cur),
-                    "rung_to": int(next_lvl),
+                    "units_from": int(cur),
+                    "units_to": int(target),
                     "add_units": add_units,
                     "signed_units": _signed_units,
                     "cross_net_cap": cross_net_cap,
@@ -5927,8 +6166,10 @@ def _mc_min_position_topup_scan_v31(
 
         print(
             f"  [MC-TOPUP] {'DRY ' if dry_run else ''}{side} {instr}: "
-            f"STRONG_MOMENTUM + 方向一致 | {int(cur)}→{next_lvl} 手 (+{add_units}) "
-            f"| rule=v31 first={_feu} cap={_EFFECTIVE_LOTS}"
+            f"STRONG_MOMENTUM + 方向一致 | {int(cur)}→{target} 手 (+{add_units}) "
+            f"| rule=one-shot first={_feu} max={_EFFECTIVE_LOTS} "
+            f"hold≥{_MC_MIN_HOLD_MIN}min cooldown≥{_MC_TOPUP_COOLDOWN_MIN}min "
+            f"| fresh entry={_fresh_entry} SL={sl} TP={tp}"
         )
         if dry_run:
             continue
@@ -5940,7 +6181,10 @@ def _mc_min_position_topup_scan_v31(
                     "action": side,
                     "stop_loss": sl,
                     "take_profit": tp,
-                    "comment": f"MC-TOPUP prev={int(cur)} add={add_units} regime=STRONG",
+                    "comment": (
+                        f"MC-TOPUP prev={int(cur)} add={add_units} "
+                        f"regime=STRONG tu={int(datetime.now(timezone.utc).timestamp())}"
+                    ),
                 },
                 strategy_tag=(rec.get("raw_tag") or f"MC-TOPUP_{instr}"),
             )
@@ -6820,12 +7064,16 @@ def run_cycle(dry_run: bool = None):
     global _EFFECTIVE_LOTS, _MAX_OPEN_POSITIONS, _cross_net_cap, _MC_MIN_LOT
     global _MC_MIN_POS_ENABLED
     global _MC_TOPUP_CAP_GUARD
+    global _MC_MIN_HOLD_MIN, _MC_TOPUP_SPLIT_RATIOS, _MC_TOPUP_COOLDOWN_MIN
     _EFFECTIVE_LOTS = _resolve_effective_lots()
     _MC_MIN_LOT = _resolve_min_lot()
     _MC_MIN_POS_ENABLED = bool(
         _env_or_config("MIN_LOT_STRONG_ENABLED", _MC_MIN_POS_ENABLED, value_type=bool)
     )
     _MC_TOPUP_CAP_GUARD = _resolve_mc_topup_cap_guard()
+    _MC_MIN_HOLD_MIN = _resolve_min_hold_min()
+    _MC_TOPUP_COOLDOWN_MIN = _resolve_topup_cooldown_min()
+    _MC_TOPUP_SPLIT_RATIOS = _resolve_topup_split_ratios()
 
     # Clear every cycle-scoped cache at the START of the cycle so that no
     # snapshot / candle / spec survives into the next run (the scheduler may
@@ -7079,20 +7327,6 @@ def run_cycle(dry_run: bool = None):
             )
         )
 
-    # ===== MC regime → 最小仓位 / 阶梯补仓（老仓，每轮扫描；复用已加载的 MC 缓存）=====
-    # Stage 1：TOPUP 在本轮 MC regime / cap 计算之后执行，显式接收本轮的
-    # cross_net_cap / max_open_positions，不再读取上一轮遗留的 module global。
-    # Stage 2b：cap_guard_mode 由 run.env/config MC_TOPUP_CAP_GUARD 解析（默认 off）。
-    try:
-        _mc_min_position_topup_scan_v31(
-            dry_run,
-            cross_net_cap=_cross_net_cap,
-            max_open_positions=_MAX_OPEN_POSITIONS,
-            cap_guard_mode=_MC_TOPUP_CAP_GUARD,
-        )
-    except Exception as _topup_exc:
-        print(f"  [MC-TOPUP] scan error (non-fatal): {_topup_exc}")
-
     _print_mc_snapshot()
 
     # Diagnostics use the FIRST enabled group's quote_ccy AND its actual
@@ -7285,6 +7519,25 @@ def run_cycle(dry_run: bool = None):
                     )
                 except Exception:
                     _sig["s28_alignment"] = 0.0
+
+    # TOPUP runs only after this cycle's strategy signals exist, so each add-on
+    # can use fresh, same-direction entry/SL/TP levels from a valid signal.
+    _fresh_signals_by_pair = {
+        str(_sig.get("pair") or ""): _sig
+        for _gr in all_results
+        for _sig in (_gr.get("signals") or [])
+        if _sig.get("pair")
+    }
+    try:
+        _mc_min_position_topup_scan_v31(
+            dry_run,
+            cross_net_cap=_cross_net_cap,
+            max_open_positions=_MAX_OPEN_POSITIONS,
+            cap_guard_mode=_MC_TOPUP_CAP_GUARD,
+            fresh_signals_by_pair=_fresh_signals_by_pair,
+        )
+    except Exception as _topup_exc:
+        print(f"  [MC-TOPUP] scan error (non-fatal): {_topup_exc}")
 
     _executed_count = 0
     _rejected_count = 0
