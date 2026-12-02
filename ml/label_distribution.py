@@ -23,7 +23,7 @@ from regime_labels import REGIMES, LabelParams, classify, persistence_filter, ru
 NEUTRAL_MAX_PCT = 40.0   # spec section 6.1
 MIN_CLASS_PCT = 8.0
 SENS_PCT = 0.20
-SENS_PARAMS = ["er_trend", "d_trend", "vp_high", "vp_low", "d_consol", "r_consol"]
+SENS_PARAMS = ["er_trend", "d_trend", "vp_low", "d_consol", "r_consol"]
 
 
 # --------------------------------------------------------------------------- #
@@ -44,7 +44,7 @@ def md_table(df: pd.DataFrame, fmt: str = "{:.1f}", index: bool = True) -> str:
 
 
 def per_pair_labels(df: pd.DataFrame, p: LabelParams) -> pd.Series:
-    raw = classify(df["D"], df["ER"], df["R"], df["VP"], df["label_valid"], p)
+    raw = classify(df["D"], df["ER"], df["R"], df["RV_percentile"], df["label_valid"], p)
     raw.index = df.index
     out = pd.Series(index=df.index, dtype=object)
     for _, idx in df.groupby("pair").groups.items():
@@ -137,7 +137,7 @@ def spot_sample(v: pd.DataFrame, n: int = 50, seed: int = 7) -> pd.DataFrame:
     per = int(np.ceil(n / len(REGIMES)))
     parts = [g.sample(min(per, len(g)), random_state=seed) for _, g in v.groupby("label")]
     s = pd.concat(parts).sample(frac=1, random_state=seed).head(n).sort_values("close_time")
-    s = s[["pair", "close_time", "label", "D", "ER", "R", "VP"]].copy()
+    s = s[["pair", "close_time", "label", "D", "ER", "R", "RV_percentile"]].copy()
     s["reviewer_agrees"] = ""
     s["notes"] = ""
     return s
@@ -166,7 +166,7 @@ def charts(df: pd.DataFrame, sample: pd.DataFrame, outdir: Path, H: int):
         end = g["close_time"].iloc[min(len(g) - 1, k + H)]
         ax.axvspan(r.close_time, end, alpha=0.12)
         ax.set_title(f"{r.pair} {r.close_time:%Y-%m-%d %H:%M} -> {r.label} "
-                     f"(D={r.D:.2f} ER={r.ER:.2f} R={r.R:.2f} VP={r.VP:.0f})", fontsize=9)
+                     f"(D={r.D:.2f} ER={r.ER:.2f} R={r.R:.2f} RVpct={r.RV_percentile:.0f})", fontsize=9)
         fig.autofmt_xdate()
         fig.tight_layout()
         fig.savefig(outdir / f"{i:02d}_{r.pair}_{r.label}.png", dpi=90)
@@ -213,8 +213,12 @@ def main(argv=None):
     sec += ["## 2. Stability over time (% by calendar quarter, all pairs)", md_table(by_quarter(v)), ""]
 
     sec += ["## 3. Transition matrices (row = from, % to)",
-            "### Hour to hour", md_table(transitions(v, None)), "",
-            f"### At stride H={p.horizon} (non-overlapping)", md_table(transitions(v, p.horizon)), ""]
+            "### Daily sampling (every timestamp)",
+            "Self-transition here is inflated by the ~80% forward-window overlap (spec 6.1).",
+            md_table(transitions(v, None)), "",
+            f"### Stride-H sampling (H={p.horizon}, non-overlapping windows)",
+            "Self-transition target 65-85% applies to this scheme only (spec 6.1).",
+            md_table(transitions(v, p.horizon)), ""]
 
     dw = dwell(v)
     if not dw.empty:

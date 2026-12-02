@@ -1,16 +1,19 @@
-"""Reference implementation of regime_label_spec.md (v0.1).
+"""Reference implementation of regime_label_spec.md (v0.2).
 
-Shared by build_features.py and label_distribution.py so that the labels in the
-dataset and the labels recomputed for sensitivity analysis come from one code path.
+Bar cadence is configurable via LabelParams.cadence (default daily "1D"); the
+weekly case "1W" works through the same code path. bars_per_day is DERIVED from
+the cadence (daily = 1.0, weekly = 0.2, ...) so that "trading-day" quantities
+(the RV history length) convert to bars without a second, drift-prone setting.
 
 Conventions
 -----------
 * All frames are indexed by bar CLOSE time (UTC), sorted ascending.
-* Label at row t uses only the forward window (t, t+H] (H rows = H trading hours,
-  weekends are absent from the data so they do not consume horizon).
-* Baseline scale factors (daily ATR, trailing volatility distribution) use data <= t.
-* The weekend gap (>= 40h between consecutive bars) is removed from price paths
-  (gap-adjusted prices), so a Sunday-open gap is never measured as a trend.
+* Label at row t uses only the forward window (t, t+H]; H is in bars of the label
+  cadence. Non-trading days are absent from the data, so they do not consume horizon.
+* Baseline scale factors (ATR, trailing volatility distribution) use data <= t.
+* A gap (weekend/holiday, i.e. a spacing >= gap_multiplier * cadence) is removed
+  from price paths (gap-adjusted prices), so a re-open jump is never measured as a
+  trend.
 """
 from __future__ import annotations
 
@@ -22,26 +25,47 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-REGIMES = ("STRONG_MOMENTUM", "NEUTRAL", "CONSOLIDATION", "HIGH_VOLATILITY")
-WEEKEND_GAP_HOURS = 40.0
+REGIMES = ("STRONG_MOMENTUM", "NEUTRAL", "CONSOLIDATION")
+DEFAULT_CADENCE = "1D"
+
+# bars per trading day, used only to convert RV-history length (in days) to bars
+_BARS_PER_DAY = {"1h": 24.0, "2h": 12.0, "4h": 6.0, "1d": 1.0, "1w": 0.2}
+
+
+def bars_per_day_for(cadence: str) -> float:
+    return _BARS_PER_DAY.get(str(cadence).strip().lower(), 1.0)
 
 
 @dataclass(frozen=True)
 class LabelParams:
-    horizon: int = 24            # H, in trading-hour bars
-    er_trend: float = 0.35       # STRONG_MOMENTUM: ER >=
-    d_trend: float = 1.0         # STRONG_MOMENTUM: D >=   (daily-ATR units)
-    vp_high: float = 90.0        # HIGH_VOLATILITY: VP >=  (percentile, 0-100)
-    vp_low: float = 30.0         # CONSOLIDATION: VP <=
-    d_consol: float = 0.5        # CONSOLIDATION: D <=
-    r_consol: float = 1.0        # CONSOLIDATION: R <=
-    min_dwell: int = 3           # persistence filter (bars)
-    rv_hist_days: int = 250      # trailing distribution length for VP
-    bars_per_day: int = 24
-    max_missing_bars: int = 2    # window invalid if more bars missing
+    cadence: str = DEFAULT_CADENCE   # bar frequency: "1D" daily, "1W" weekly, "1h" hourly
+    horizon: int = 5                 # H, in label-cadence bars (spec: 5 trading days)
+    er_trend: float = 0.35           # STRONG_MOMENTUM: ER >=
+    d_trend: float = 1.0             # STRONG_MOMENTUM: D >=   (ATR units)
+    vp_low: float = 30.0             # CONSOLIDATION: RV_percentile <=
+    d_consol: float = 0.5            # CONSOLIDATION: D <=
+    r_consol: float = 1.0            # CONSOLIDATION: R <=
+    min_dwell: int = 2               # persistence filter (bars)
+    rv_hist_days: int = 250          # trailing distribution length for RV_percentile (trading days)
+    max_missing_bars: int = 1        # window invalid if more bars missing inside it
+    gap_multiplier: float = 2.5      # spacing >= this * cadence is a weekend/holiday gap
 
     def replace(self, **kw) -> "LabelParams":
         return dataclasses.replace(self, **kw)
+
+    @property
+    def step(self) -> pd.Timedelta:
+        """Nominal bar spacing."""
+        return pd.Timedelta(self.cadence)
+
+    @property
+    def bars_per_day(self) -> float:
+        """Bars per trading day, derived from cadence (single source of truth)."""
+        return bars_per_day_for(self.cadence)
+
+    @property
+    def rv_hist_bars(self) -> int:
+        return max(2, int(round(self.rv_hist_days * self.bars_per_day)))
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)
@@ -59,16 +83,18 @@ class LabelParams:
 # --------------------------------------------------------------------------- #
 # Gap handling
 # --------------------------------------------------------------------------- #
-def gap_info(df: pd.DataFrame) -> pd.DataFrame:
+def gap_info(df: pd.DataFrame, p: LabelParams) -> pd.DataFrame:
     """df: index=close_time, columns open/high/low/close.
 
-    Returns lr (gap-aware log return), missing (bars missing before each bar,
-    weekend closures excluded), is_gap, and gap-adjusted OHLC (adj_*).
+    Returns lr (gap-aware log return), missing (bars missing before each bar, gaps
+    excluded), is_gap, and gap-adjusted OHLC (adj_*).
     """
+    step = p.step
     ct = pd.Series(df.index, index=df.index)
-    gap_h = ct.diff().dt.total_seconds() / 3600.0
-    is_gap = (gap_h >= WEEKEND_GAP_HOURS).fillna(False)
-    missing = (gap_h - 1.0).clip(lower=0).round().where(~is_gap, 0.0).fillna(0.0)
+    dt = ct.diff()
+    is_gap = (dt >= p.gap_multiplier * step).fillna(False)
+    steps = (dt / step).round()
+    missing = (steps - 1).clip(lower=0).where(~is_gap, 0.0).fillna(0.0)
 
     prev_close = df["close"].shift()
     jump = (df["open"] - prev_close).where(is_gap, 0.0).fillna(0.0)
@@ -110,10 +136,10 @@ def _trailing_rank(v: np.ndarray, hist: np.ndarray, n_hist: int,
     return out
 
 
-def forward_measurements(df: pd.DataFrame, atr_d: pd.Series, p: LabelParams) -> pd.DataFrame:
-    """D, ER, R, VP over (t, t+H] plus validity. df index = close_time."""
+def forward_measurements(df: pd.DataFrame, atr_scale: pd.Series, p: LabelParams) -> pd.DataFrame:
+    """D, ER, R, RV_percentile over (t, t+H] plus validity. df index = close_time."""
     H = p.horizon
-    g = gap_info(df)
+    g = gap_info(df, p)
     c = g["adj_close"]
 
     net = (c.shift(-H) - c).abs()
@@ -124,14 +150,13 @@ def forward_measurements(df: pd.DataFrame, atr_d: pd.Series, p: LabelParams) -> 
     fmax = g["adj_high"].rolling(H).max().shift(-H)
     fmin = g["adj_low"].rolling(H).min().shift(-H)
 
-    atr = atr_d.where(atr_d > 0)
+    atr = atr_scale.where(atr_scale > 0)
     D = net / atr
     R = (fmax - fmin) / atr
 
-    trail_rv = g["lr"].rolling(H).std()
-    fwd_rv = trail_rv.shift(-H)
-    vp = _trailing_rank(fwd_rv.to_numpy(float), trail_rv.to_numpy(float),
-                        p.rv_hist_days * p.bars_per_day)
+    trail_rv = g["lr"].rolling(H).std()          # trailing, known at each bar
+    fwd_rv = trail_rv.shift(-H)                  # realized RV over (t, t+H]
+    vp = _trailing_rank(fwd_rv.to_numpy(float), trail_rv.to_numpy(float), p.rv_hist_bars)
 
     fwd_missing = g["missing"].rolling(H).sum().shift(-H)
 
@@ -139,10 +164,11 @@ def forward_measurements(df: pd.DataFrame, atr_d: pd.Series, p: LabelParams) -> 
     m["D"] = D
     m["ER"] = er
     m["R"] = R
-    m["VP"] = vp
+    m["RV_percentile"] = vp
     m["fwd_missing"] = fwd_missing
     m["label_valid"] = (
-        m[["D", "ER", "R", "VP"]].notna().all(axis=1) & (fwd_missing <= p.max_missing_bars)
+        m[["D", "ER", "R", "RV_percentile"]].notna().all(axis=1)
+        & (fwd_missing <= p.max_missing_bars)
     )
     return m
 
@@ -150,17 +176,15 @@ def forward_measurements(df: pd.DataFrame, atr_d: pd.Series, p: LabelParams) -> 
 # --------------------------------------------------------------------------- #
 # Classification + persistence filter
 # --------------------------------------------------------------------------- #
-def classify(D, ER, R, VP, valid, p: LabelParams) -> pd.Series:
-    """Spec section 3. Priority: STRONG_MOMENTUM > HIGH_VOLATILITY > CONSOLIDATION > NEUTRAL."""
-    D, ER, R, VP = (np.asarray(x, float) for x in (D, ER, R, VP))
+def classify(D, ER, R, RV_percentile, valid, p: LabelParams) -> pd.Series:
+    """Spec section 3. Priority: STRONG_MOMENTUM > CONSOLIDATION > NEUTRAL."""
+    D, ER, R, RV_percentile = (np.asarray(x, float) for x in (D, ER, R, RV_percentile))
     valid = np.asarray(valid, bool)
     lab = np.full(len(D), "NEUTRAL", dtype=object)
     with np.errstate(invalid="ignore"):
-        consol = (VP <= p.vp_low) & (D <= p.d_consol) & (R <= p.r_consol)
-        hv = VP >= p.vp_high
+        consol = (RV_percentile <= p.vp_low) & (D <= p.d_consol) & (R <= p.r_consol)
         mom = (ER >= p.er_trend) & (D >= p.d_trend)
-    lab[consol] = "CONSOLIDATION"     # applied in ascending priority,
-    lab[hv] = "HIGH_VOLATILITY"       # highest priority written last
+    lab[consol] = "CONSOLIDATION"
     lab[mom] = "STRONG_MOMENTUM"
     lab[~valid] = None
     return pd.Series(lab, dtype=object)
@@ -226,6 +250,6 @@ def persistence_filter(labels: pd.Series, min_dwell: int, max_passes: int = 10) 
 
 def label_from_measurements(m: pd.DataFrame, p: LabelParams) -> tuple[pd.Series, pd.Series]:
     """Returns (label_raw, label) for ONE pair (rows contiguous in time)."""
-    raw = classify(m["D"], m["ER"], m["R"], m["VP"], m["label_valid"], p)
+    raw = classify(m["D"], m["ER"], m["R"], m["RV_percentile"], m["label_valid"], p)
     raw.index = m.index
     return raw, persistence_filter(raw, p.min_dwell)

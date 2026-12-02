@@ -139,3 +139,21 @@ Regime only moves the **position ceiling** and (for CONSOLIDATION) the entry fil
 "truncated ranks must not equal full-sample ranks" compares two wrong implementations and is trivially true. Replace with a **prefix-invariance** assertion: `RV_hist` at t must be identical whether or not rows after t exist (same spirit as test 1).
 
 Everything else accepted: §1.1–1.3, §2, §3, §4, §5, §6.2–6.3, §7.2, §8 (Decisions 1–8). After R1+R2 and M1+M2: **P0-1 lockable; proceed to `build_features.py`.**
+
+---
+
+## G. v0.2 — Lock (final)
+
+**Verdict: LOCKED**, pending one text correction inside R1. R2 ✅, M1 ✅, M2 ✅ and §1–§9 all accepted.
+
+### R1 correction — the shipped tie rule is NOT "lexicographic"
+The v0.2 resolution (replicate the shipped tie instead of prescribing NEUTRAL) is the right call, but the stated rule is inaccurate. Code path:
+
+`counts.most_common(1)[0]` (`scheduled_runner_v3.py:2637`) → `heapq.nlargest(1, ...)` → `max(...)`, and `max` returns the **first** maximal element. Combined with `Counter`'s insertion order, a tie returns the regime **first encountered in `group_pairs` iteration order** — i.e. Counter insertion order, **not** the lexicographically first.
+
+**Worked example**: `group_pairs` yields `['NEUTRAL', 'NEUTRAL', 'CONSOLIDATION', 'CONSOLIDATION']` → shipped returns `NEUTRAL` (first inserted); a "lexicographic" rule would wrongly return `CONSOLIDATION`.
+
+**Correct §1.1 text**:
+> On an equal count, the shipped `_get_group_mc_regime` returns the regime **first encountered in `group_pairs` iteration order** (Counter insertion order). Evaluation replicates this exactly.
+
+With that one-line fix, **P0-1 `regime_label_spec.md` v0.2 is locked**, and `build_features.py` / label-distribution / leakage-test scaffolds can start.
