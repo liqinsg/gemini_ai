@@ -24,7 +24,7 @@ from .trading_core import (
 
 # Strategy helpers
 from .strategy_helpers import *
-from .find_support_resistence import get_support_resistance
+from .find_support_resistence import get_support_resistance, get_weekly_extremes
 from .sl_tp_helper import *
 from .indicator_provider import *
 from .regime_detector import *

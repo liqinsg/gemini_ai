@@ -3,6 +3,44 @@
 """
 Central configuration — edit this file to control all strategy behaviour.
 Do not hardcode these values elsewhere in the codebase.
+    Build the runtime OANDA connection profile.
+
+    Responsibility:
+        - Select Demo/Practice or Live environment.
+        - Select the corresponding API token.
+        - Discover and return account IDs for the selected environment.
+        - Create the OANDA API client for the selected environment.
+
+    Important:
+        This function is ONLY responsible for OANDA connection/environment
+        configuration. It does NOT select strategy parameters or trading
+        profiles.
+
+        Strategy/profile configuration is handled separately by
+        config_bot.load_profile("profile1" / "profile2" / ...).
+
+    Relationship:
+        OANDA_ENV       -> selects Demo/Live OANDA environment
+        --profile 2     -> selects strategy profile2 / Account 002
+        get_oanda_profile()
+                        -> provides the OANDA connection context
+        load_profile()
+                        -> provides strategy parameters
+
+    Example:
+        get_oanda_profile()
+            -> Demo/Practice API + Demo account IDs
+
+        load_profile("profile2")
+            -> Profile 2 strategy parameters + Account 002
+
+    Do NOT create another OANDA context/profile function unless the
+    architecture is intentionally redesigned.
+    Example usage:
+        profile = get_oanda_profile()
+        print(profile["env"], profile["token"], profile["account_ids"])
+        python config_oanda.py --env demo --summary
+        python config_oanda.py --env live --summary
 """
 import os
 import re
@@ -11,17 +49,20 @@ from dotenv import load_dotenv
 from pathlib import Path
 import oandapyV20
 import oandapyV20.endpoints.accounts as oanda_accounts
+import oandapyV20.endpoints.pricing as oanda_pricing
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 load_dotenv(PROJECT_ROOT / ".env", override=False)
-load_dotenv(PROJECT_ROOT / "run.env", override=True)
+load_dotenv(PROJECT_ROOT / "run.env", override=False)
 
 # 常量定义
 OANDA_ENV_DEMO = "practice"
 OANDA_ENV_LIVE = "live"
 
 # 1. 基础 Token 导入
-OANDA_API_TOKEN_DEMO = os.getenv("OANDA_API_TOKEN_DEMO", os.getenv("OANDA_API_TOKEN", ""))
+OANDA_API_TOKEN_DEMO = os.getenv(
+    "OANDA_API_TOKEN_DEMO", os.getenv("OANDA_API_TOKEN", "")
+)
 OANDA_API_TOKEN_LIVE = os.getenv("OANDA_API_TOKEN_LIVE", "")
 
 # 2. 账号 ID 基础变量映射 (Demo 与 Live)
@@ -30,13 +71,18 @@ OANDA_ACCOUNT_ID_DEMO_1 = os.getenv("OANDA_ACCOUNT_ID_DEMO_1", "101-003-39389016
 OANDA_ACCOUNT_ID_DEMO_2 = os.getenv("OANDA_ACCOUNT_ID_DEMO_2", "101-003-39389016-002")
 OANDA_ACCOUNT_ID_DEMO_3 = os.getenv("OANDA_ACCOUNT_ID_DEMO_3", "101-003-39389016-003")
 OANDA_ACCOUNT_ID_DEMO_4 = os.getenv("OANDA_ACCOUNT_ID_DEMO_4", "101-003-39389016-004")
+OANDA_ACCOUNT_ID_DEMO_5 = os.getenv("OANDA_ACCOUNT_ID_DEMO_5", "101-003-39389016-005")
+OANDA_ACCOUNT_ID_DEMO_6 = os.getenv("OANDA_ACCOUNT_ID_DEMO_6", "101-003-39389016-006")
 
 OANDA_ACCOUNT_ID_1_LIVE = os.getenv("OANDA_ACCOUNT_ID_1_LIVE", "001-003-21515688-001")
 OANDA_ACCOUNT_ID_2_LIVE = os.getenv("OANDA_ACCOUNT_ID_2_LIVE", "001-003-21515688-002")
 OANDA_ACCOUNT_ID_3_LIVE = os.getenv("OANDA_ACCOUNT_ID_3_LIVE", "001-003-21515688-003")
 OANDA_ACCOUNT_ID_4_LIVE = os.getenv("OANDA_ACCOUNT_ID_4_LIVE", "001-003-21515688-004")
 
-_is_live_environment = os.getenv("OANDA_ENV", "practice").strip().lower() in {"live", "real"}
+_is_live_environment = os.getenv("OANDA_ENV", "practice").strip().lower() in {
+    "live",
+    "real",
+}
 if _is_live_environment:
     OANDA_ENV = OANDA_ENV_LIVE
     OANDA_API_TOKEN = OANDA_API_TOKEN_LIVE
@@ -70,7 +116,9 @@ def get_oanda_profile(env_override: str = None) -> dict:
     selected_token = OANDA_API_TOKEN_LIVE if is_live else OANDA_API_TOKEN_DEMO
 
     # 匹配对应环境下的 Account ID 变量
-    var_regex = r"^OANDA_ACCOUNT_ID_\d+_LIVE$" if is_live else r"^OANDA_ACCOUNT_ID_(DEMO_)?\d+$"
+    var_regex = (
+        r"^OANDA_ACCOUNT_ID_\d+_LIVE$" if is_live else r"^OANDA_ACCOUNT_ID_(DEMO_)?\d+$"
+    )
 
     account_ids = []
     for name, value in vars(sys.modules[__name__]).items():
@@ -82,16 +130,19 @@ def get_oanda_profile(env_override: str = None) -> dict:
     account_list = [acc_id for _, acc_id in account_ids]
 
     # 初始化对应环境的 API Client
-    api_client = None
+    oanda_client = None
     if selected_token:
-        api_client = oandapyV20.API(access_token=selected_token, environment=selected_env)
+        oanda_client = oandapyV20.API(
+            access_token=selected_token, environment=selected_env
+        )
 
     return {
         "env": selected_env,
         "token": selected_token,
-        "api": api_client,
+        "oanda_client": oanda_client,
+        "api": oanda_client,
         "account_ids": account_list,
-        "raw_config": account_ids
+        "raw_config": account_ids,
     }
 
 
@@ -101,8 +152,54 @@ api = default_profile["api"]
 
 
 # ────────────────────────────────────────────────────────────────
+# 市场状态检查 (Market Status Check)
+# ────────────────────────────────────────────────────────────────
+
+
+def is_market_open(instrument: str = "EUR_USD", env_override: str = None) -> bool:
+    """
+    Check whether `instrument` is currently tradeable on OANDA.
+
+    Replaces day-of-week / hardcoded trading-hours logic with a live
+    query to the pricing endpoint. The 'tradeable' field reflects
+    real-time market state — false when the market is closed
+    (weekend, holiday) or halted — even if local clock logic thinks
+    it should be open.
+
+    Uses the same profile/client as the rest of this module, so it
+    automatically respects OANDA_ENV (demo vs live).
+    """
+    profile = get_oanda_profile(env_override)
+    client = profile["api"]
+    account_id = (
+        profile["account_ids"][0] if profile["account_ids"] else OANDA_ACCOUNT_ID
+    )
+
+    if not client or not account_id:
+        print("[MARKET CHECK] ❌ No API client / account available (token not set)")
+        return False
+
+    try:
+        params = {"instruments": instrument}
+        resp = client.request(
+            oanda_pricing.PricingInfo(accountID=account_id, params=params)
+        )
+        prices = resp.get("prices", [])
+        if not prices:
+            print(f"[MARKET CHECK] ❌ {instrument}: no pricing data returned")
+            return False
+        tradeable = bool(prices[0].get("tradeable", False))
+        print(f"[MARKET CHECK] {instrument}: {'OPEN' if tradeable else 'CLOSED'}")
+        return tradeable
+    except Exception as exc:
+        print(f"[MARKET CHECK] ❌ {instrument}: request failed — {str(exc)[:150]}")
+        return False
+
+
+# ────────────────────────────────────────────────────────────────
 # 辅助函数 (用于 CLI 自检与账号发现)
 # ────────────────────────────────────────────────────────────────
+
 
 def _discover_accounts(token: str, env_name: str, label: str):
     if not token:
@@ -152,8 +249,10 @@ def _compare_accounts(config_ids, discovered_accounts, label: str):
         for aid in sorted(extra):
             print(f"   {aid}")
 
-    exact = (config_set == discovered_set)
-    print(f"\n{'✅' if exact else '❌'} {label}: {'EXACT MATCH' if exact else 'MISMATCH'}")
+    exact = config_set == discovered_set
+    print(
+        f"\n{'✅' if exact else '❌'} {label}: {'EXACT MATCH' if exact else 'MISMATCH'}"
+    )
     return exact
 
 
@@ -175,6 +274,79 @@ def _fetch_summary(account_id, token, env_name):
         return False
 
 
+def validate_oanda_setup(env_override: str = None, quiet: bool = False) -> dict:
+    """Runtime validation: token + env + account_ids all match OANDA's view.
+
+    Returns dict:
+        ok           (bool)   True = all configured IDs are visible with this token+env
+        env          (str)   resolved environment ("practice" / "live")
+        token_ok     (bool)  True = token is set and API call succeeded
+        token_len    (int)
+        configured   (list)   configured account IDs
+        visible      (list)   account IDs returned by OANDA AccountList
+        matched      (list)   intersection
+        missing      (list)   configured but not visible → likely wrong token/env
+        extra        (list)   visible but not configured → harmless but noisy
+        error        (str|None)
+    """
+    profile = get_oanda_profile(env_override)
+    result = {
+        "ok": False,
+        "env": profile["env"],
+        "token_ok": bool(profile["token"]),
+        "token_len": len(profile["token"]) if profile["token"] else 0,
+        "configured": list(profile["account_ids"]),
+        "visible": [],
+        "matched": [],
+        "missing": [],
+        "extra": [],
+        "error": None,
+    }
+
+    if not profile["token"]:
+        result["error"] = "API token not set"
+        if not quiet:
+            print(f"[OANDA VALIDATE] ❌ {profile['env'].upper()}: {result['error']}")
+        return result
+
+    try:
+        client = oandapyV20.API(
+            access_token=profile["token"], environment=profile["env"]
+        )
+        resp = client.request(oanda_accounts.AccountList())
+        visible_ids = [
+            acc.get("id", "") for acc in resp.get("accounts", []) if acc.get("id")
+        ]
+        result["visible"] = visible_ids
+    except Exception as exc:
+        result["token_ok"] = False
+        result["error"] = f"AccountList failed: {exc}"
+        if not quiet:
+            print(f"[OANDA VALIDATE] ❌ {profile['env'].upper()}: {result['error']}")
+        return result
+
+    cfg_set = set(result["configured"])
+    vis_set = set(result["visible"])
+    result["matched"] = sorted(cfg_set & vis_set)
+    result["missing"] = sorted(cfg_set - vis_set)
+    result["extra"] = sorted(vis_set - cfg_set)
+    result["ok"] = len(result["configured"]) > 0 and len(result["missing"]) == 0
+
+    if not quiet:
+        tag = "✅" if result["ok"] else "❌"
+        print(
+            f"[OANDA VALIDATE] {tag} {profile['env'].upper()} | token={result['token_len']}ch | "
+            f"configured={len(result['configured'])} visible={len(result['visible'])} "
+            f"matched={len(result['matched'])} missing={len(result['missing'])} extra={len(result['extra'])}"
+        )
+        if result["missing"]:
+            print(f"  ❌ MISSING (token/env mismatch?): {result['missing']}")
+        if result["extra"]:
+            print(f"  ⚠️  EXTRA (visible but not configured): {result['extra']}")
+
+    return result
+
+
 def main(show_summary=False, env_override=None):
     profile = get_oanda_profile(env_override)
 
@@ -189,16 +361,28 @@ def main(show_summary=False, env_override=None):
         print("❌ API Token 未配置，退出校验")
         return 1
 
-    visible = _discover_accounts(profile["token"], profile["env"], f"{profile['env'].upper()} Token")
-    matched_ok = bool(visible) and _compare_accounts(profile["account_ids"], visible, profile["env"].upper())
+    visible = _discover_accounts(
+        profile["token"], profile["env"], f"{profile['env'].upper()} Token"
+    )
+    matched_ok = bool(visible) and _compare_accounts(
+        profile["account_ids"], visible, profile["env"].upper()
+    )
 
     if show_summary and visible:
         print(f"\n📋 {profile['env'].upper()} ACCOUNT SUMMARIES")
         for acc in visible:
             _fetch_summary(acc.get("id"), profile["token"], profile["env"])
 
+    # ── Market status test (EUR/USD) ──────────────────────────
+    print("\n" + "─" * 65)
+    print("🕒 MARKET STATUS TEST")
+    print("─" * 65)
+    is_market_open("EUR_USD", env_override=env_override)
+
     print("\n" + "=" * 65)
-    print(f"FINAL RESULT → {profile['env'].upper()}: {'✅ PASS' if matched_ok else '❌ FAIL'}")
+    print(
+        f"FINAL RESULT → {profile['env'].upper()}: {'✅ PASS' if matched_ok else '❌ FAIL'}"
+    )
     return 0 if matched_ok else 1
 
 

@@ -4,21 +4,23 @@ Core trading utilities: OANDA client, order execution, price formatting, Gemini 
 """
 
 from datetime import datetime
-from zoneinfo import ZoneInfo
 import json
+import time
 import importlib
 from oandapyV20 import API
 from google import genai
 from google.genai import types
 import oandapyV20.endpoints.instruments as instruments
 import oandapyV20.endpoints.pricing as pricing
-from config import OANDA_ACCOUNT_ID
+from config_oanda import OANDA_ACCOUNT_ID
 from utils.oanda_state import build_client_extensions
 
-from config import (
+from config_oanda import (
     OANDA_ENV,
     OANDA_API_TOKEN,
     OANDA_ACCOUNT_ID,
+)
+from config import (
     GEMINI_API_KEY,
     GEMINI_NEWS_MODEL,
     USE_GEMINI_AI,
@@ -207,6 +209,7 @@ def execute_market_trade(signal, units_override=None, dry_run: bool = False, cli
                 "price": tp_str
             },
             "clientExtensions": client_extensions,
+            "tradeClientExtensions": client_extensions,
         }
     }
     try:
@@ -500,12 +503,77 @@ def close_position(instrument: str, dry_run: bool = False) -> bool:
         return False
 
 
-def forex_market_closed():
-    now = datetime.now(ZoneInfo("Europe/London"))
-    wd = now.weekday()
+# 2026-11-30 Task 6: legacy calendar-based ``forex_market_closed()`` removed.
+# Authoritative halt gate = ``config_oanda.is_market_open()`` (OANDA tradeable);
+# runner v3 blocks every mutation path in ``utils/trading_core_v2.py`` when
+# market_closed=True. Do not reintroduce clock/session windows here.
 
-    return (
-        wd == 5 or                    # Saturday
-        (wd == 6 and now.hour < 21) or  # Sunday before open
-        (wd == 4 and now.hour >= 21)    # Friday after close
-    )
+
+def diagnose_pair_position(pair: str):
+    """Read-only diagnostic: compare trades and positions for one pair."""
+
+    print(f"\n{'=' * 60}")
+    print(f"[DIAGNOSTIC] {pair}")
+    print(f"{'=' * 60}")
+
+    # 1. Query OpenTrades
+    try:
+        trades_module = importlib.import_module(
+            "oandapyV20.endpoints.trades"
+        )
+
+        req = trades_module.OpenTrades(
+            accountID=OANDA_ACCOUNT_ID
+        )
+
+        oanda_client.request(req)
+
+        trades = req.response.get("trades", [])
+
+        print(f"\n[OPEN TRADES] Total: {len(trades)}")
+
+        for trade in trades:
+            if trade.get("instrument") != pair:
+                continue
+
+            print({
+                "id": trade.get("id"),
+                "instrument": trade.get("instrument"),
+                "currentUnits": trade.get("currentUnits"),
+                "openTime": trade.get("openTime"),
+                "clientExtensions": trade.get("clientExtensions"),
+                "stopLossOrder": trade.get("stopLossOrder"),
+                "takeProfitOrder": trade.get("takeProfitOrder"),
+            })
+
+    except Exception as exc:
+        print(f"[OPEN TRADES ERROR] {exc}")
+
+    # 2. Query OpenPositions
+    try:
+        positions_module = importlib.import_module(
+            "oandapyV20.endpoints.positions"
+        )
+
+        req = positions_module.OpenPositions(
+            accountID=OANDA_ACCOUNT_ID
+        )
+
+        oanda_client.request(req)
+
+        positions = req.response.get("positions", [])
+
+        print(f"\n[OPEN POSITIONS] Total: {len(positions)}")
+
+        for position in positions:
+            if position.get("instrument") != pair:
+                continue
+
+            print({
+                "instrument": position.get("instrument"),
+                "long": position.get("long"),
+                "short": position.get("short"),
+            })
+
+    except Exception as exc:
+        print(f"[OPEN POSITIONS ERROR] {exc}")

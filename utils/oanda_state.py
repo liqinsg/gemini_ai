@@ -6,12 +6,24 @@ context never depend on a local `state/` directory.
 """
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from hashlib import sha256
 from typing import Any, Mapping
 
 import oandapyV20.endpoints.orders as orders_ep
 import oandapyV20.endpoints.trades as trades_ep
+import oandapyV20.endpoints.transactions as transactions_ep
+
+
+BOT_OWNED_TAG_ROOT = "GEMINIAIBOT_V3"
+_BOT_TAG_SEP = "::"
+
+
+def _tag_with_bot_root(strategy_tag: str) -> str:
+    if strategy_tag.startswith(BOT_OWNED_TAG_ROOT + _BOT_TAG_SEP):
+        return strategy_tag
+    return f"{BOT_OWNED_TAG_ROOT}{_BOT_TAG_SEP}{strategy_tag}"
 
 
 def _normalise_signal_time(value: Any) -> str:
@@ -28,7 +40,10 @@ def build_client_extensions(
     *,
     bar_time: Any = None,
 ) -> dict:
-    """Build deterministic OANDA metadata for one signal/bar event."""
+    """Build deterministic OANDA metadata for one signal/bar event.
+    The tag is always wrapped with the system-owned root prefix so that
+    later reconciliation can reliably distinguish bot trades from manual.
+    """
     instrument = str(signal.get("pair", signal.get("instrument", "UNKNOWN"))).upper()
     instrument = instrument.replace("/", "_")
     bar_time = _normalise_signal_time(
@@ -43,12 +58,28 @@ def build_client_extensions(
         for key in ("action", "entry", "stop_loss", "take_profit", "reasoning")
     )
     fingerprint = sha256(fingerprint_source.encode("utf-8")).hexdigest()[:12].upper()
-    client_id = f"{strategy_tag.upper()}_{instrument}_{bar_time or fingerprint}"
-    comment = (
+    uniq = sha256(
+        f"{fingerprint_source}|{bar_time}|{datetime.now(timezone.utc).isoformat()}|{os.urandom(8).hex()}".encode(
+            "utf-8"
+        )
+    ).hexdigest()[:8].upper()
+    final_tag = _tag_with_bot_root(strategy_tag)
+    stable_base = f"{final_tag.upper()}_{instrument}_{bar_time or fingerprint}"
+    client_id = f"{stable_base}_{uniq}"
+    user_comment = (signal.get("comment") if isinstance(signal, dict) else getattr(signal, "comment", None)) or ""
+    user_comment = str(user_comment).strip()
+    default_comment = (
         f"action={signal.get('action', '')}; bar={bar_time or 'unspecified'}; "
         f"signal={fingerprint}"
     )
-    return {"id": client_id[:128], "tag": strategy_tag[:128], "comment": comment[:128]}
+    if user_comment:
+        if len(user_comment) + 4 + len(default_comment) <= 128:
+            comment = f"{user_comment} || {default_comment}"
+        else:
+            comment = user_comment[:128]
+    else:
+        comment = default_comment
+    return {"id": client_id[:128], "tag": final_tag[:128], "comment": comment[:128]}
 
 
 def get_open_trades_and_orders(api_client, account_id: str, instrument: str) -> tuple[list[dict], list[dict]]:
@@ -225,6 +256,27 @@ def get_closed_trades(
         )
     )
     return response.get("trades", [])
+
+
+def closed_trade_was_take_profit(
+    api_client, account_id: str, closed_trade: Mapping[str, Any]
+) -> bool:
+    """Confirm a closed trade was closed by its attached take-profit order."""
+    transaction_ids = closed_trade.get("closingTransactionIDs") or []
+    trade_id = str(closed_trade.get("id") or "")
+    for transaction_id in transaction_ids:
+        response = api_client.request(
+            transactions_ep.TransactionDetails(account_id, str(transaction_id))
+        )
+        transaction = response.get("transaction") if isinstance(response, dict) else None
+        if not isinstance(transaction, dict):
+            continue
+        if (
+            transaction.get("type") == "TAKE_PROFIT_ORDER"
+            and str(transaction.get("tradeID") or "") == trade_id
+        ):
+            return True
+    return False
 
 
 def build_post_exit_context(closed_trades: list[dict], now: datetime | None = None) -> dict:

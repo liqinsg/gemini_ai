@@ -2,7 +2,16 @@
 """
 Central configuration — edit this file to control all strategy behaviour.
 Do not hardcode these values elsewhere in the codebase.
+
+v7 (legacy compatibility)
+-------------------------
+Most strategy parameters have been migrated to the config_bot_v3.py v4 block
+(generic, no JPY_ prefix) plus config_bot_v3.STRATEGY_GROUPS / PIP_SIZE_BY_QUOTE.
+This file retains the JPY-prefixed legacy params + scheduler-specific constants
+so the existing runners keep working unchanged. New code should import from
+config_bot_v3, not config.py.
 """
+
 import os
 from pathlib import Path
 from dotenv import load_dotenv
@@ -10,25 +19,8 @@ from config_oanda import *
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 load_dotenv(PROJECT_ROOT / ".env", override=False)
-load_dotenv(PROJECT_ROOT / "run.env", override=True)
+load_dotenv(PROJECT_ROOT / "run.env", override=False)
 
-
-# def _environment_value(base_name: str, default: str = "") -> str:
-#     """Return the active environment's value, falling back to the generic key."""
-#     suffix = "LIVE" if OANDA_ENV.lower() in {"live", "real"} else "DEMO"
-#     return os.getenv(f"{base_name}_{suffix}", os.getenv(base_name, default))
-
-
-# ==========================================
-# OANDA connection
-# ==========================================
-# OANDA_ENV = os.getenv("OANDA_ENV", "practice")
-# OANDA_API_TOKEN = _environment_value("OANDA_API_TOKEN")
-# OANDA_ACCOUNT_ID = _environment_value("OANDA_ACCOUNT_ID")
-# OANDA_ACCOUNT_ID_1 = _environment_value("OANDA_ACCOUNT_ID_1")  # 保留 — 单独映射
-# OANDA_ACCOUNT_ID_2 = _environment_value("OANDA_ACCOUNT_ID_DEMO_2", "101-003-39389016-002")
-# OANDA_ACCOUNT_ID_3 = _environment_value("OANDA_ACCOUNT_ID_DEMO_3", "101-003-39389016-003")
-# OANDA_ACCOUNT_ID_4 = _environment_value("OANDA_ACCOUNT_ID_DEMO_4", "101-003-39389016-004")
 # ==========================================
 # Scheduler
 # ==========================================
@@ -55,10 +47,10 @@ SIGNAL_TIMEFRAMES = [
 # 仅模块级严格默认值。运行时由 load_strategy_config(debug_level) 覆盖。
 # 请勿在此处硬编码测试值 → 用 CLI --debug 1/2/3 代替。
 # =====================================================
-ALIGNMENT_THRESHOLD = 3       # 严格默认：3
+ALIGNMENT_THRESHOLD = 3  # 严格默认：3
 STRENGTH_GAP_THRESHOLD = 1.5  # 严格默认：1.5
-MIN_STRENGTH_SCORE = -2.0     # 严格默认：-2.0
-STRENGTH_CUTOFF_RATIO = 0.4   # 默认0.4（max_gap 的比例作为最低入场门槛）
+MIN_STRENGTH_SCORE = 0.15  # -2.0  # 严格默认：-2.0
+STRENGTH_CUTOFF_RATIO = 0.4  # 默认0.4（max_gap 的比例作为最低入场门槛）
 
 REQUIRE_ALIGNED = ALIGNMENT_THRESHOLD
 # TP / SL in pips (JPY pairs: 1 pip = 0.01)
@@ -69,6 +61,8 @@ SPREAD_PIPS = 3  # conservative spread buffer added to SL
 # add this alias (it does not rename anything else).
 SL_PIPS = SL_BUFFER_PIPS
 MIN_RR = 1.2
+# R:R 硬门回退（v3 主源 config_bot.ENABLE_MIN_RR_GATE，默认 False = 放开，只记录不阻断）
+ENABLE_MIN_RR_GATE = False
 # ==========================================
 # RISK LEVEL (1 = safest, 10 = most aggressive)
 # Controls position size per trade.
@@ -131,23 +125,10 @@ EXPIRE_AFTER = 1440  # minutes (1 day)
 # every filter in a single cycle before ANY trade is taken.
 MIN_QUALIFYING_PAIRS = 3  # or 2-3
 # Candidate currencies / pairs universe
-CURRENCIES = ["USD", "EUR", "GBP", "AUD", "NZD", "CAD", "JPY"]
-STRENGTH_PAIRS = [
-    "EUR_USD",
-    "GBP_USD",
-    "AUD_USD",
-    "USD_CAD",
-    "USD_JPY",
-    "EUR_GBP",
-    "EUR_JPY",
-    "EUR_AUD",
-    "EUR_CAD",
-    "GBP_JPY",
-    "GBP_AUD",
-    "GBP_CAD",
-    "AUD_JPY",
-    "AUD_CAD",
-]
+CURRENCIES = ["USD", "EUR", "GBP", "AUD", "JPY", "CHF"]
+# STRENGTH_PAIRS 单一真源 = config_bot.py（2026-11-30 T0 迁移）；此处 re-export，
+# 保持既有 `from config import STRENGTH_PAIRS` 调用点不变，勿在本文件重复定义。
+from config_bot import STRENGTH_PAIRS  # noqa: F401  (re-export)
 STRENGTH_TIMEFRAMES = {"H1": 1, "H4": 3, "H8": 6}
 STRENGTH_FAST_LOOKBACK = 5  # bars
 STRENGTH_SLOW_LOOKBACK = 20  # bars
@@ -161,6 +142,15 @@ ENABLE_ATR_NORMALIZED_STRENGTH = False
 ENABLE_BREAKOUT_CONFIRMATION = False
 BREAKOUT_CONFIRMATION_CLOSES = 2
 ENABLE_ATR_SLTP = True
+# --- ATR LOW-VOLATILITY FILTER (entry gate) ---
+# 在行情清淡 (ATR 过低) 时拒绝开仓，避免被假突破轻易止损。
+# 关闭 → 跳过检查；开启 → ATR 低于任一阈值即 SKIP。
+# DEPRECATED FOR v3: v3 主源是 config_bot.ENABLE_ATR_MINIMUM_FILTER / ATR_MIN_PIPS /
+# ATR_MIN_RELATIVE_PCT；下面的键仅作旧 runner 回退。2026-11-30 Task 4：override
+# 旁路默认关闭（config_bot ATR_MIN_FILTER_BYPASS_OVERRIDE=False）。
+ENABLE_ATR_MIN_FILTER = True
+ATR_MIN_ABSOLUTE = 0.060  # legacy fallback; v3 uses config_bot ATR_MIN_PIPS=6.0
+ATR_MIN_RELATIVE_PCT = 0.045  # 与 config_bot ATR_MIN_RELATIVE_PCT 保持一致
 # --- News filter ---
 ENABLE_NEWS_FILTER = False
 NEWS_LOG_PATH = "news_events.log"
@@ -174,6 +164,7 @@ JPY_PIP = 0.01
 MIN_MARKET_STRENGTH = 0.03
 FRONT_RUN_PIPS = 15
 MIN_RR = 1.2
+ENABLE_MIN_RR_GATE = False  # v3 主源 config_bot；默认 False = 放开，rr 仅记录
 # --- JPYTrendStrategy ATR-based SL/TP (only used when ENABLE_ATR_SLTP=True) ---
 JPY_ATR_PERIOD = 14
 JPY_ATR_HISTORY_LOOKBACK = 50
@@ -212,7 +203,9 @@ MIN_VALID_PAIRS_TO_TRADE = 1
 # Minimum number of qualifying pairs that must agree in the same direction
 # before a trade is taken (e.g. require at least 2 BUYs or 2 SELLs).
 # Set to 2 or 3 if you want stricter consensus.
-MIN_DOMINANT_PAIRS = 3
+MIN_DOMINANT_PAIRS = 1
+# Multi-currency resonance gate: N pairs must pass strength cutoff
+MIN_STRENGTH_PASSING_PAIRS = 2
 DEBUG_SLTP = True  # print raw entry/sl/tp/S-R values before the validity check; flip off once diagnosed
 # --- Allow single strong pair & only trade top pair(s) ---
 TRADE_TOP_PAIRS = 3  # Always trade only single strongest/weakest pair per cycle
@@ -368,6 +361,73 @@ POST_EXIT_SIZE_MULTIPLIER = {
 }
 POST_EXIT_STRICT_WINDOW_HOURS = 24.0
 # ==========================================
+# LOTS MANAGEMENT — Item 1: PROB-CONVICTION ENTRY SIZING (shrink-only)
+# ==========================================
+# Consumed by utils/prob_zone_sizing.py. Reduces entry lots when the MC
+# probability annotation shows low directional conviction. NEVER amplifies:
+# size_scale ∈ [F_LO, 1.0]. Missing/stale/degenerate/narrow data → F_LO
+# (fail-closed, never full size).
+#   ENABLED       : master switch (compute + apply)
+#   SHADOW        : also append a shadow record every time (apply + shadow)
+#   MC_TIMEFRAME  : MC snapshot timeframe driving the sizing ("D" only for now)
+#   REQUIRE_ALIGNED: block entry when MC direction conflicts (default False = shrink only)
+PROB_ZONE_SIZING = {
+    "ENABLED": True,
+    "SHADOW": True,
+    "MC_TIMEFRAME": "D",
+    "S0": 0.10,
+    "S1": 0.40,
+    "F_LO": 0.25,
+    "R_REF": 2.0,
+    "C_LO": 0.25,
+    "MIN_LOT_LIVE": 1,
+    "MIN_LOT_DEMO": 1000,
+    "REQUIRE_ALIGNED": False,
+    "MC_MIN_ALIGNED_PCT": 50.0,
+    # 2026-12-02 Owner 拍板（方案 A，见 docs/plans/2026-12-01-mc-algo-realign.md P1）：
+    # regime 已由 _regime_tier_units 定档（天花板），此处不再按 regime 二次缩仓，
+    # 消除「同一 regime 被惩罚两次」。=1.0 后：CONSOLIDATION 仍因档位基数=最小而保持小仓；
+    # NEUTRAL 改由 conv(S) 确信度 / risk_cap(W) 主导（低确信轻仓、高确信重仓）。
+    "REGIME_MIN_MULT": 1.0,
+    "VERDICT_MODE": "soft",
+    "VERDICT_SOFT_MULT": 0.5,
+    "FAILCLOSED_SKIP": False,
+}
+# ==========================================
+# LOTS MANAGEMENT — Item 2: SCALE-OUT (partial take-profit)
+# ==========================================
+# Consumed by utils/scale_out.py. At +1R close 50% of the original lots, at
+# +2R close the remaining 50%. R is anchored on the INITIAL entry/SL.
+#   ENABLED  : master switch (compute + apply)
+#   SHADOW   : also append a shadow record every time (apply + shadow)
+#   LADDER   : [(R threshold, fraction of ORIGINAL units), ...]
+#   MIN_UNITS: smallest closeable chunk (OANDA integer lots)
+SCALE_OUT = {
+    "ENABLED": True,
+    "SHADOW": True,
+    "LADDER": [(1.0, 0.5), (2.0, 0.5)],
+    "MIN_UNITS": 1,
+}
+# ==========================================
+# 主动出局 — WEAK-STRENGTH EXIT (weakest-in-group proactive close)
+# ==========================================
+# Consumed by utils/weak_strength_exit.py. 出场与入场对称：入场按 strength
+# 取最强，出场按「方向调整支撑分」升序，平掉**组内垫底 N 名**。
+# 支撑分: BUY=base−quote / SELL=quote−base（越低越该平）。
+#   ENABLED        : master switch (compute + apply)
+#   SHADOW         : also append a shadow record every time (apply + shadow)
+#   N              : 每个组每周期最多主动平 N 笔（默认 1；调大 = 一次多平）
+#   MIN_GROUP_SIZE : 组内可评估笔数下限（默认 2）；不足 → 整组本轮不主动平
+#                    （消除「单笔组必然垫底被平」的提前出局）
+# NOTE: 按用户确认，本轮不做 tag/comment 所有权过滤，也不跳过 OVERRIDE
+#       （bot 账号不手工开仓，故「条件够一律关」安全）。
+WEAK_STRENGTH_EXIT = {
+    "ENABLED": True,
+    "SHADOW": True,
+    "N": 1,
+    "MIN_GROUP_SIZE": 2,
+}
+# ==========================================
 # ORDER IDEMPOTENCY TAG — brokered, not file-backed
 # ==========================================
 # Prefix stamped into every order's clientExtensions.tag. Duplicate-entry
@@ -431,11 +491,15 @@ POST_EXIT_RULES = {
 MC_REGIME_ENABLED = True
 # CONSOLIDATION 模式下, 候选信号的 |strength_score| 必须 ≥ 此门槛才放行。
 MC_REGIME_STRENGTH_HURDLE_CONSOLIDATION = 0.08
-# --- 每 regime 的最大候选开仓数 ---
-# CONSOLIDATION: 严格限 1 个 (即使多个合格也只选 top1)
-# NEUTRAL:       最多 3 个 (取 top N + 方向兼容过滤)
-# AGGRESSIVE:    最多 4 个 (全部方向一致才开)
-MC_MAX_POSITIONS_NEUTRAL = 3
+# --- Full cross-strength (all currencies) extreme threshold ---
+# When |delta| ≥ this → logs ⚠️ EXTREME flag (v1: display-only, no trade)
+CROSS_STRENGTH_EXTREME_THRESHOLD = 2.0
+# --- 每 regime 的最大并发持仓数 (并发上限 = 4) ---
+# CONSOLIDATION: 严格限 1 个 (防守, 即使多个合格也只选 top1)
+# NEUTRAL:       最多 4 个 (并发上限 4)
+# AGGRESSIVE:    最多 4 个 (强共识 → 逐周期建仓填满到 4)
+# 注: 每周期仍最多开 1 笔 (MAX_NEW_ENTRIES_PER_CYCLE / run.env MAX_ENTRIES)。
+MC_MAX_POSITIONS_NEUTRAL = 4
 MC_MAX_POSITIONS_CONSOLIDATION = 1
 MC_MAX_POSITIONS_AGGRESSIVE = 4
 # --- 止盈倍率 (take_profit = entry ± |entry - SL| * TP_MULTIPLIER) ---
@@ -460,6 +524,9 @@ MC_EXIT_TIGHTNESS_AGGRESSIVE = 1.0
 #   逐个实盘下单. 实验性功能, 默认关闭.
 ENABLE_MC_BASKET_EXECUTION = True
 
+# ===== v1.5.5 渐进加仓控制 =====
+MAX_NEW_ENTRIES_PER_CYCLE = 1
+
 # ==========================================
 # MC-REGIME → Dynamic-Risk exit_tightness threading
 # ==========================================
@@ -476,26 +543,26 @@ ENABLE_CLUSTER_LOUD_LOG_ON_FILL_FAILURE = True
 # Phase A: Observation Only — 仅记录, 不控制入场
 # ==========================================
 # — Scheduler (UTC 0) —
-MC_DAILY_RUN_UTC_HOUR    = 8     # Daily MC: every day at 08:00 UTC
-MC_WEEKLY_RUN_UTC_DAY    = 1     # Weekly MC: every Monday
-MC_WEEKLY_RUN_UTC_HOUR   = 8     #            at 08:00 UTC
+MC_DAILY_RUN_UTC_HOUR = 8  # Daily MC: every day at 08:00 UTC
+MC_WEEKLY_RUN_UTC_DAY = 1  # Weekly MC: every Monday
+MC_WEEKLY_RUN_UTC_HOUR = 8  #            at 08:00 UTC
 
 # — Probability Direction Thresholds —
-MC_BULL_THRESHOLD        = 0.55  # >55% → Bullish
-MC_BEAR_THRESHOLD        = 0.45  # <45% → Bearish
+MC_BULL_THRESHOLD = 0.55  # >55% → Bullish
+MC_BEAR_THRESHOLD = 0.45  # <45% → Bearish
 # 0.45 ~ 0.55 → Neutral
 
 # — Daily MC (D: short-term / timing) —
-D_WINDOW_DAYS            = 90    # Lookback window
-D_FORECAST_DAYS          = 5     # Forecast horizon
+D_WINDOW_DAYS = 90  # Lookback window
+D_FORECAST_DAYS = 5  # Forecast horizon
 
 # — Weekly MC (W: medium-term / regime context) —
-W_WINDOW_DAYS            = 728   # ~104 weeks lookback
-W_FORECAST_DAYS          = 35    # ~5 weeks forecast horizon
+W_WINDOW_DAYS = 728  # ~104 weeks lookback
+W_FORECAST_DAYS = 35  # ~5 weeks forecast horizon
 
 # — JPY Cross-Market Regime Consistency (W dimension) —
-JPY_REGIME_PAIRS         = ["USD_JPY", "EUR_JPY", "GBP_JPY", "AUD_JPY"]
-JPY_REGIME_STRONG_COUNT  = 3     # ≥3 same direction = STRONG regime
+JPY_REGIME_PAIRS = ["USD_JPY", "EUR_JPY", "GBP_JPY", "AUD_JPY"]
+JPY_REGIME_STRONG_COUNT = 3  # ≥3 same direction = STRONG regime
 
 # — Alignment Observation Schema —
 # Phase A: labels & logs only. NO trading / NO filtering.
@@ -506,15 +573,22 @@ JPY_REGIME_STRONG_COUNT  = 3     # ≥3 same direction = STRONG regime
 #   Opposite directions →  0 / CONFLICT
 #   Any neutral alone →    0 / NEUTRAL
 MC_ALIGNMENT_LOG_FIELDS = [
-    "timestamp_utc", "pair",
+    "timestamp_utc",
+    "pair",
     "strategy_direction",
-    "D_p_up", "D_p_down", "D_regime",
-    "W_p_up", "W_p_down", "W_regime",
+    "D_p_up",
+    "D_p_down",
+    "D_regime",
+    "W_p_up",
+    "W_p_down",
+    "W_regime",
     "mc_internal_alignment",
     "mc_strategy_alignment",
     "jpy_regime_weekly",
-    "outcome", "realized_pnl",
-    "max_favorable_pips", "max_adverse_pips",
+    "outcome",
+    "realized_pnl",
+    "max_favorable_pips",
+    "max_adverse_pips",
 ]
 
 # =====================================================
@@ -527,10 +601,23 @@ NORMAL_CONFIG = {
 }
 
 DEBUG_LEVELS = {
-    3: {"ALIGNMENT_THRESHOLD": 1, "STRENGTH_GAP_THRESHOLD": 999, "MIN_STRENGTH_SCORE": -999},
-    2: {"ALIGNMENT_THRESHOLD": 2, "STRENGTH_GAP_THRESHOLD": 999, "MIN_STRENGTH_SCORE": -999},
-    1: {"ALIGNMENT_THRESHOLD": 2, "STRENGTH_GAP_THRESHOLD": 3.0, "MIN_STRENGTH_SCORE": -3.0},
+    3: {
+        "ALIGNMENT_THRESHOLD": 1,
+        "STRENGTH_GAP_THRESHOLD": 999,
+        "MIN_STRENGTH_SCORE": -999,
+    },
+    2: {
+        "ALIGNMENT_THRESHOLD": 2,
+        "STRENGTH_GAP_THRESHOLD": 999,
+        "MIN_STRENGTH_SCORE": -999,
+    },
+    4: {
+        "ALIGNMENT_THRESHOLD": 2,
+        "STRENGTH_GAP_THRESHOLD": 3.0,
+        "MIN_STRENGTH_SCORE": -3.0,
+    },
 }
+
 
 def load_strategy_config(debug_level=None):
     if debug_level is None:
@@ -539,7 +626,9 @@ def load_strategy_config(debug_level=None):
     if level in DEBUG_LEVELS:
         cfg = DEBUG_LEVELS[level].copy()
         print(f"\n🔧 [CONFIG] DEBUG LEVEL {level} — ENTRY RULES RELAXED")
-        print(f"   ALIGN={cfg['ALIGNMENT_THRESHOLD']}  GAP={cfg['STRENGTH_GAP_THRESHOLD']}  MIN={cfg['MIN_STRENGTH_SCORE']}\n")
+        print(
+            f"   ALIGN={cfg['ALIGNMENT_THRESHOLD']}  GAP={cfg['STRENGTH_GAP_THRESHOLD']}\n"
+        )
         return cfg
     print(f"⚠️  Invalid debug level {level} → using NORMAL config")
     return NORMAL_CONFIG.copy()

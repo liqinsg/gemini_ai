@@ -105,6 +105,33 @@ def get_support_resistance(
     return result
 
 
+def get_weekly_extremes(instrument: str, weeks: int = 13) -> dict:
+    """
+    Donchian-style structural anchors: lowest low / highest high over the most
+    recent ``weeks`` weekly candles.
+
+    Used by the W-structure stop-loss (2026-12-01) as the *anchor* for a
+    medium/long-term trend position (BUY → recent N-week low, SELL → recent
+    N-week high).  Distinct from :func:`get_support_resistance`, which returns
+    the nearest *fractal swing* levels; this returns the raw window extremes.
+
+    Returns:
+        {"low": float|None, "high": float|None, "weeks": int, "bars": int}
+    """
+    weeks = max(int(weeks), 1)
+    candles = get_candles(instrument, "W", weeks)
+    if not candles:
+        return {"low": None, "high": None, "weeks": weeks, "bars": 0}
+    lows = [float(c["mid"]["l"]) for c in candles]
+    highs = [float(c["mid"]["h"]) for c in candles]
+    return {
+        "low": min(lows),
+        "high": max(highs),
+        "weeks": weeks,
+        "bars": len(candles),
+    }
+
+
 # ==========================================
 # STEP 1: CURRENCY STRENGTH RANKING
 # ==========================================
