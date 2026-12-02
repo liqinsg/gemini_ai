@@ -384,7 +384,11 @@ PROB_ZONE_SIZING = {
     "MIN_LOT_DEMO": 1000,
     "REQUIRE_ALIGNED": False,
     "MC_MIN_ALIGNED_PCT": 50.0,
-    "REGIME_MIN_MULT": 0.25,
+    # 2026-12-02 Owner 拍板（方案 A，见 docs/plans/2026-12-01-mc-algo-realign.md P1）：
+    # regime 已由 _regime_tier_units 定档（天花板），此处不再按 regime 二次缩仓，
+    # 消除「同一 regime 被惩罚两次」。=1.0 后：CONSOLIDATION 仍因档位基数=最小而保持小仓；
+    # NEUTRAL 改由 conv(S) 确信度 / risk_cap(W) 主导（低确信轻仓、高确信重仓）。
+    "REGIME_MIN_MULT": 1.0,
     "VERDICT_MODE": "soft",
     "VERDICT_SOFT_MULT": 0.5,
     "FAILCLOSED_SKIP": False,

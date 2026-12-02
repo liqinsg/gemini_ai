@@ -52,7 +52,7 @@ _CFG_FALLBACK: Dict[str, Any] = {
     "MIN_LOT_DEMO": 1000,
     "REQUIRE_ALIGNED": False,
     "MC_MIN_ALIGNED_PCT": 50.0,
-    "REGIME_MIN_MULT": 0.25,
+    "REGIME_MIN_MULT": 1.0,  # 与 config.py(PROB_ZONE_SIZING) 保持同步（方案 A：不再二次缩仓）
     "VERDICT_MODE": "soft",
     "VERDICT_SOFT_MULT": 0.5,
     "FAILCLOSED_SKIP": False,
