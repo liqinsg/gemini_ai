@@ -1,0 +1,13 @@
+{
+  "cadence": "1D",
+  "horizon": 5,
+  "er_trend": 0.35,
+  "d_trend": 1.0,
+  "vp_low": 40.0,
+  "d_consol": 0.75,
+  "r_consol": 2.4,
+  "min_dwell": 2,
+  "rv_hist_days": 250,
+  "max_missing_bars": 1,
+  "gap_multiplier": 2.5
+}

@@ -350,6 +350,20 @@ class BaseCurrencyTrendStrategy(Strategy):
         self.ATR_REL_Z_FLOOR = getattr(
             _config_bot, "ATR_REL_Z_FLOOR", getattr(_config, "ATR_REL_Z_FLOOR", -1.0)
         )
+        # 2026-12-03 ATR 门（M1 灰度）：门槛所用 ATR 粒度应与短线 SL/TP 执行周期一致
+        # （"门与尺同钟"）。默认 "D" = 维持现状（零行为变化）；短线上线后改 H1/H4。
+        self.ATR_GATE_GRANULARITY = getattr(
+            _config_bot,
+            "ATR_GATE_GRANULARITY",
+            getattr(_config, "ATR_GATE_GRANULARITY", "D"),
+        )
+        # ATR_REL_VOL_ENFORCE=True → 相对历史门（z ≤ ATR_REL_Z_FLOOR）直接拒单；
+        # False（默认）→ 仅影子记录（ATR_REL_VOL_SHADOW），零行为变化。
+        self.ATR_REL_VOL_ENFORCE = getattr(
+            _config_bot,
+            "ATR_REL_VOL_ENFORCE",
+            getattr(_config, "ATR_REL_VOL_ENFORCE", False),
+        )
         self.ATR_MIN_ABSOLUTE_PIPS = (
             atr_min_pips
             if atr_min_pips is not None
@@ -398,14 +412,24 @@ class BaseCurrencyTrendStrategy(Strategy):
             )
             skip_reasons["low_vol_atr"] = skip_reasons.get("low_vol_atr", 0) + 1
             return True
-        if self.ATR_REL_VOL_SHADOW and (z_score or 0.0) <= self.ATR_REL_Z_FLOOR:
-            print(
-                f"    [ATR-REL-SHADOW] {pair} quiet vs own history z={z_score:.2f} "
-                "(log-only; not blocked this cycle)"
-            )
-            skip_reasons["low_vol_relative_shadow"] = (
-                skip_reasons.get("low_vol_relative_shadow", 0) + 1
-            )
+        if (z_score or 0.0) <= self.ATR_REL_Z_FLOOR:
+            if self.ATR_REL_VOL_ENFORCE:
+                print(
+                    f"    → Skip low-vol(rel): {pair} z={z_score:.2f} ≤ "
+                    f"{self.ATR_REL_Z_FLOOR:.2f} (enforced)"
+                )
+                skip_reasons["low_vol_relative"] = (
+                    skip_reasons.get("low_vol_relative", 0) + 1
+                )
+                return True
+            if self.ATR_REL_VOL_SHADOW:
+                print(
+                    f"    [ATR-REL-SHADOW] {pair} quiet vs own history z={z_score:.2f} "
+                    "(log-only; not blocked this cycle)"
+                )
+                skip_reasons["low_vol_relative_shadow"] = (
+                    skip_reasons.get("low_vol_relative_shadow", 0) + 1
+                )
         return False
 
     def _compute_weekly_structure_sltp(
@@ -936,7 +960,10 @@ class BaseCurrencyTrendStrategy(Strategy):
             atr, z_score = None, None
             if ENABLE_ATR_SLTP or self.ENABLE_ATR_MIN_FILTER:
                 atr, z_score = get_atr_with_volatility_context(
-                    pair, self.ATR_PERIOD, self.ATR_HISTORY_LOOKBACK
+                    pair,
+                    self.ATR_PERIOD,
+                    self.ATR_HISTORY_LOOKBACK,
+                    granularity=self.ATR_GATE_GRANULARITY,
                 )
 
             if self.ENABLE_ATR_MIN_FILTER:
@@ -1123,6 +1150,18 @@ class BaseCurrencyTrendStrategy(Strategy):
 
             mode_tag = "[OVERRIDE]" if is_override else "[NORMAL]"
             print(f"    ✅ VALID {mode_tag}: {direction} {pair} | R:R {rr:.2f}")
+            # ML 置信度（0..1，中性 0.5）：直接进入打分系统（排序乘子，见
+            # scheduled_runner_v3._adjusted_components）。关闭时不下模型、恒为 0.5。
+            _ml_conf = 0.5
+            if getattr(
+                _config_bot,
+                "ML_SCORE_ENABLED",
+                getattr(_config, "ML_SCORE_ENABLED", False),
+            ):
+                try:
+                    _ml_conf = float(ml_filter.get_confidence(pair, direction))
+                except Exception:
+                    _ml_conf = 0.5
             all_valid_signals.append(
                 {
                     "pair": pair,
@@ -1138,6 +1177,8 @@ class BaseCurrencyTrendStrategy(Strategy):
                     "override_type": (override_type if is_override else None),
                     "override_ratio": (override_ratio if is_override else 0.0),
                     "priority": "HIGH" if is_override else "NORMAL",
+                    # ML 置信度（打分系统用；中性 0.5）
+                    "ml_confidence": round(_ml_conf, 4),
                     # Step 3a / B: data-fidelity passthrough for the read-only
                     # router shadow (router_shadow_bridge.build_candidates).
                     # atr is only defined on the ENABLE_ATR_SLTP=True branch, so

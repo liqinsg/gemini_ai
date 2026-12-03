@@ -280,7 +280,10 @@ def run_mc(pair: str):
         regime = f"🟢 {TF} OVERSOLD | Bullish Reversal Chance"
     elif abs(drift) > vol * 0.7 and max(p_up, p_down) > 60:
         regime = f"⚡ {TF} STRONG MOMENTUM"
-    elif abs(p_up - p_down) < 4 and abs(drift) < vol * 0.3:
+    # band/ratio widened from (4, 0.3): the old cut was silent (~2% share) and
+    # never reached the soft-oscillation band. Calibrated against v0.3 labels —
+    # see ml/out/v3/mc_consolidation_calibration.md (spec §9).
+    elif abs(p_up - p_down) < 10 and abs(drift) < vol * 0.9:
         regime = f"⏳ {TF} CONSOLIDATION RANGE"
     else:
         regime = f"🔹 {TF} NEUTRAL"

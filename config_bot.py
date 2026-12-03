@@ -50,6 +50,13 @@ ATR_MIN_RELATIVE_PCT = 0.045
 ATR_MIN_FILTER_BYPASS_OVERRIDE = False
 ATR_REL_VOL_SHADOW = True
 ATR_REL_Z_FLOOR = -1.0
+# 2026-12-03 ATR 门（M1 灰度）：
+# ATR_GATE_GRANULARITY = 门槛所用 ATR 粒度，应与短线 SL/TP 执行周期一致（"门与尺同钟"）。
+#   "D" = 维持现状（零行为变化）；短线执行 TF 落地后改为对应 TF（H1/H4）。
+# ATR_REL_VOL_ENFORCE = True 时相对历史门（z ≤ ATR_REL_Z_FLOOR）直接拒单；
+#   False（默认）= 仅影子记录（ATR_REL_VOL_SHADOW），零行为变化。
+ATR_GATE_GRANULARITY = "D"
+ATR_REL_VOL_ENFORCE = False
 # R:R 最小收益风险比硬门：2026-11-30 Owner 拍板完全放开。
 # False（默认）= 只记录 risk_reward，不阻断信号；True = 恢复 rr < MIN_RR 拒绝。
 ENABLE_MIN_RR_GATE = False
@@ -67,6 +74,18 @@ ENABLE_MC_CONFLICT_CHECK = True
 ENABLE_MC_CONFLICT_BLOCK = True
 MC_CONFLICT_PROB_THRESHOLD = 0.52
 MC_CONFLICT_SEVERE_THRESHOLD = 0.58
+
+# ── MC 历史趋势闸（2026-12-03）──
+# 单日 MC 快照只给"水平"（p_up / regime / drift 当前值），读不出"拐头/转势"。
+# 本块用 MC 日线序列（mc_results/ 落盘快照）的一阶变化做入场前置：当反向概率在
+# 窗口内走强（拐头）时，把该方向信号从"无冲突"升级为 MODERATE_HISTORY。
+# MC_HISTORY_ENABLE=False → 完全不读历史，零行为变化。
+# MC_HISTORY_ENFORCE_BLOCK=True（2026-12-03 Owner 开启）→ MODERATE_HISTORY 直接拒单；
+#   False → 仅标记 + 日志，不拒单。
+MC_HISTORY_ENABLE = True
+MC_HISTORY_WINDOW_DAYS = 5          # 用最近 N+1 个交易日的日线快照算 Δ
+MC_HISTORY_PROB_DELTA_PCT = 1.0     # 反向概率 N 日变化 ≥ 该值(百分点) → 视为拐头
+MC_HISTORY_ENFORCE_BLOCK = True     # True → MODERATE_HISTORY 直接拒单
 
 # ── MC regime → 最大并发持仓数 (并发上限 = 4) ──
 # 消费方: scheduled_runner_v3 (getattr 兜底) 与 config.py 的 MC 参数矩阵保持一致。
@@ -154,6 +173,16 @@ WEIGHT_DOMINANCE = 0.50
 WEIGHT_CONSISTENCY = 0.30
 WEIGHT_PURITY = 0.20
 
+# ── ML 进打分系统（2026-12-03）──
+# ML 模型置信度（0..1，中性 0.5）作为 adjusted_score 的中性乘子并入排序分：
+#   ml_mult = 1 + ML_SCORE_WEIGHT × (ml_confidence − 0.5) × 2   →   范围 [1−W, 1+W]
+#   adjusted_score = (w_dom·norm_dom + w_cons·cons + w_pur·purity) × ml_mult
+# 模型未训练/不可信/关闭 → ml_confidence=0.5 → ml_mult=1.0（零影响）。
+# ML_SCORE_ENABLED=False（默认）→ 完全不调用模型，零行为变化。
+# 注：模型训练/推理开关 ENABLE_ML_CONFIRMATION 位于 config.py（ml_confirmation 读 config）。
+ML_SCORE_ENABLED = True
+ML_SCORE_WEIGHT = 0.30
+
 # ── Shared Resources ──
 D_STRATEGY_GROUPS = STRATEGY_GROUPS
 EXCLUDE_CURRENCIES_GLOBAL = []
@@ -182,6 +211,8 @@ _GLOBAL_CONSTANT_KEYS: tuple[str, ...] = (
     "STRATEGY_GROUPS", "D_STRATEGY_GROUPS", "EXCLUDE_CURRENCIES_GLOBAL",
     "STRENGTH_PAIRS",
     "ENABLE_ATR_MINIMUM_FILTER", "ATR_MIN_PIPS", "ATR_MIN_RELATIVE_PCT",
+    "ATR_MIN_FILTER_BYPASS_OVERRIDE", "ATR_REL_VOL_SHADOW", "ATR_REL_Z_FLOOR",
+    "ATR_GATE_GRANULARITY", "ATR_REL_VOL_ENFORCE",
     "ENABLE_MIN_RR_GATE", "MIN_RR",
     "EARLY_EXIT_MIN_HOLD_MINUTES", "EARLY_EXIT_OVERRIDE_MIN_HOLD_MINUTES",
     "EARLY_EXIT_OVERRIDE_DISABLE_RUNNER_CLOSE",
@@ -196,9 +227,12 @@ _GLOBAL_CONSTANT_KEYS: tuple[str, ...] = (
     "MC_MAX_POSITIONS_AGGRESSIVE",
     "ENABLE_MC_CONFLICT_CHECK", "ENABLE_MC_CONFLICT_BLOCK",
     "MC_CONFLICT_PROB_THRESHOLD", "MC_CONFLICT_SEVERE_THRESHOLD",
+    "MC_HISTORY_ENABLE", "MC_HISTORY_WINDOW_DAYS",
+    "MC_HISTORY_PROB_DELTA_PCT", "MC_HISTORY_ENFORCE_BLOCK",
     "MIN_POSITION_HOLD_MIN", "MC_TOPUP_SPLIT_RATIOS", "MC_TOPUP_COOLDOWN_MIN",
     "PAIR_SELECTION_ENABLED",
     "WEIGHT_DOMINANCE", "WEIGHT_CONSISTENCY", "WEIGHT_PURITY",
+    "ML_SCORE_ENABLED", "ML_SCORE_WEIGHT",
 )
 
 # ==========================================

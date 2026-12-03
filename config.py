@@ -179,8 +179,12 @@ DATA_SOURCE = "OANDA_WITH_YAHOO_FALLBACK"
 # ==========================================
 # ML Confirmation Layer
 # ==========================================
-ENABLE_ML_CONFIRMATION = False
-ML_MIN_CONFIDENCE = 0.50
+# 2026-12-03：ML 直接进入打分系统（排序乘子，见 config_bot.ML_SCORE_*）。
+# ENABLE_ML_CONFIRMATION=True → 训练/推理模型（ml_confirmation 读本文件）。
+# ML_MIN_CONFIDENCE=0.0 → 硬门（should_avoid_pair）中性化，不丢单；
+#   ML 仅通过打分乘子影响排序，而非硬过滤。
+ENABLE_ML_CONFIRMATION = True
+ML_MIN_CONFIDENCE = 0.0
 ML_MODEL_PATH = "ml_trade_model.pkl"
 ENABLE_ML_WEIGHTED_DOMINANCE = False
 ML_RETRAIN_HOURS = 24
@@ -215,8 +219,8 @@ TRADE_TOP_PAIRS = 3  # Always trade only single strongest/weakest pair per cycle
 JPY_GROUP = [p for p in TRADE_PAIRS if p.endswith("_JPY")]
 # --- ML CONFIRMATION (MERGED MODE) ---
 # (kept as the final/authoritative block)
-ENABLE_ML_CONFIRMATION = False
-ML_MIN_CONFIDENCE = 0.50
+ENABLE_ML_CONFIRMATION = True
+ML_MIN_CONFIDENCE = 0.0
 ML_TRAIN_PAIR = "USDJPY=X"
 DEMO_MODE = False
 # --------------------------

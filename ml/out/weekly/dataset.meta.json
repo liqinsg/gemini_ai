@@ -1,0 +1,38 @@
+{
+  "params": {
+    "cadence": "1W",
+    "horizon": 5,
+    "er_trend": 0.35,
+    "d_trend": 1.0,
+    "vp_low": 30.0,
+    "d_consol": 0.5,
+    "r_consol": 1.0,
+    "min_dwell": 2,
+    "rv_hist_days": 250,
+    "max_missing_bars": 1,
+    "gap_multiplier": 2.5
+  },
+  "pairs": [
+    "AUD_JPY",
+    "AUD_USD",
+    "EUR_AUD",
+    "EUR_GBP",
+    "EUR_JPY",
+    "EUR_USD",
+    "GBP_AUD",
+    "GBP_JPY",
+    "GBP_USD",
+    "NZD_USD",
+    "USD_CHF",
+    "USD_JPY"
+  ],
+  "rows": 3144,
+  "valid_label_rows": 2496,
+  "time_range": [
+    "2021-12-06 00:00:00+00:00",
+    "2026-12-07 00:00:00+00:00"
+  ],
+  "macro_file": null,
+  "events_file": null,
+  "created_utc": "2026-12-03T01:32:00.744804+00:00"
+}
