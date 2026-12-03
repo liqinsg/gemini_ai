@@ -522,7 +522,7 @@ def _shadow_record_block(
 def _cycle_cache_reset() -> None:
     """Invalidate every cycle-scoped cache.  Called at cycle start."""
     global _ALL_OPEN_TRADES_CACHE, _LAST_OPEN_TRADES_SNAPSHOT
-    global _MARKET_CLOSED_AT_STARTUP, _API, _MC_CACHE, _PROB_INDEX
+    global _MARKET_CLOSED_AT_STARTUP, _API, _MC_CACHE, _PROB_INDEX, _MC_HISTORY_CACHE
     _ALL_OPEN_TRADES_CACHE = None
     # Stage C 影子日志：清空上一周期快照，避免把旧持仓带入本周期日志。
     _LAST_OPEN_TRADES_SNAPSHOT = None
@@ -532,6 +532,7 @@ def _cycle_cache_reset() -> None:
     if _risk_adapter is not None:
         _risk_adapter._spec_cache.clear()
     _MC_CACHE.clear()
+    _MC_HISTORY_CACHE.clear()
     _PROB_INDEX.clear()
     _MARKET_CLOSED_AT_STARTUP = bool(_market_closed_val)
     _API = _ApiCallCounter()
@@ -2666,7 +2667,16 @@ MC_CONFLICT_SEVERE_THRESHOLD = getattr(
     _config_bot, "MC_CONFLICT_SEVERE_THRESHOLD", 0.58
 )
 
+# ── MC 历史趋势闸（2026-12-03）──
+# 单日快照给"水平"，序列给"拐头"。见 _fetch_mc_history_trend()。
+MC_HISTORY_ENABLE = getattr(_config_bot, "MC_HISTORY_ENABLE", True)
+MC_HISTORY_WINDOW_DAYS = int(getattr(_config_bot, "MC_HISTORY_WINDOW_DAYS", 5))
+MC_HISTORY_PROB_DELTA_PCT = getattr(_config_bot, "MC_HISTORY_PROB_DELTA_PCT", 1.0)
+MC_HISTORY_ENFORCE_BLOCK = getattr(_config_bot, "MC_HISTORY_ENFORCE_BLOCK", False)
+
 _MC_CACHE: dict = {}
+# cycle 内按 pair 缓存：{normalized_pair: {day: {p_up, p_down, ann_drift_pct}}}
+_MC_HISTORY_CACHE: dict = {}
 
 # LOTS MANAGEMENT (Item 1): once-per-cycle MC probability index keyed by the
 # MC snapshot key (e.g. "USDJPY=X").  Populated in run_cycle(); read in
@@ -2742,6 +2752,123 @@ def _fetch_mc_direction_prob(pair: str) -> dict | None:
         return None
 
 
+def _normalize_mc_pair(pair: str) -> str:
+    return str(pair).upper().replace("=X", "").replace("=", "").replace("_", "")
+
+
+def _load_mc_history_series(pair: str) -> dict:
+    """近 N 日 MC 日线序列 {day: {"p_up","p_down","ann_drift_pct"}}（按日升序）。
+
+    合并两类落盘快照：per-pair（mc_D_<PAIR>_*.json）与 all_pairs（mc_D_all_pairs_*.json）；
+    同日多份取时间戳最新者。cycle 内按 pair 缓存，避免重复读盘。
+    """
+    key = _normalize_mc_pair(pair)
+    if key in _MC_HISTORY_CACHE:
+        return _MC_HISTORY_CACHE[key]
+    series: dict = {}
+    mc_dir = PROJECT_ROOT / "mc_results"
+    try:
+        names = os.listdir(mc_dir)
+    except OSError as exc:
+        print(f"  [MC HIST] {pair} history scan failed: {exc}")
+        _MC_HISTORY_CACHE[key] = series
+        return series
+
+    pat = re.compile(r"^mc_D_(.+?)_(\d{8})_(\d{4})\.json$")
+    for name in names:
+        m = pat.match(name)
+        if not m:
+            continue
+        tag, day_raw, tm = m.group(1), m.group(2), m.group(3)
+        is_self = tag == key
+        is_all = tag == "all_pairs"
+        if not (is_self or is_all):
+            continue
+        try:
+            with open(mc_dir / name, "r") as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        item = None
+        if is_all:
+            results = data.get("results") if isinstance(data, dict) else None
+            if isinstance(results, dict):
+                for k, v in results.items():
+                    if _normalize_mc_pair(k) == key:
+                        item = v
+                        break
+        elif isinstance(data, dict):
+            item = data
+        if not isinstance(item, dict):
+            continue
+        p_up = item.get("p_up", item.get("p_up_pct"))
+        if p_up is None:
+            continue
+        day = f"{day_raw[:4]}-{day_raw[4:6]}-{day_raw[6:]}"
+        rec_day = str(item.get("date") or day)
+        try:
+            p_up_f = float(p_up)
+            p_down_f = float(
+                item.get("p_down", item.get("p_down_pct", 100.0 - p_up_f))
+            )
+        except (ValueError, TypeError):
+            continue
+        prev = series.get(rec_day)
+        if prev is None or tm >= prev["_tm"]:
+            series[rec_day] = {
+                "_tm": tm,
+                "p_up": p_up_f,
+                "p_down": p_down_f,
+                "ann_drift_pct": item.get("ann_drift_pct"),
+            }
+    for rec in series.values():
+        rec.pop("_tm", None)
+    _MC_HISTORY_CACHE[key] = series
+    return series
+
+
+def _fetch_mc_history_trend(pair: str) -> dict | None:
+    """近窗口 MC 一阶变化：Δp_up / Δp_down / Δdrift（相对 N 个交易日前的快照）。
+
+    数据不足（可用交易日 < N+1）→ None（fail-open，退回纯当日快照逻辑）。
+    交易日连续性护栏：base 快照必须落在 cur 之前 N+4 个日历日内，否则说明历史有
+    缺口（稀疏快照），退化为 fail-open——宁可不算，也不拿"2 个月前的点"当"5 日前的点"。
+    """
+    if not MC_HISTORY_ENABLE:
+        return None
+    series = _load_mc_history_series(pair)
+    days = sorted(series.keys())
+    n = max(1, int(MC_HISTORY_WINDOW_DAYS))
+    if len(days) < n + 1:
+        return None
+    try:
+        base_gap = (
+            datetime.strptime(days[-1], "%Y-%m-%d")
+            - datetime.strptime(days[-1 - n], "%Y-%m-%d")
+        ).days
+    except ValueError:
+        return None
+    if base_gap > n + 4:
+        return None
+    cur, base = series[days[-1]], series[days[-1 - n]]
+    drift_cur, drift_base = cur.get("ann_drift_pct"), base.get("ann_drift_pct")
+    ddrift = None
+    if drift_cur is not None and drift_base is not None:
+        try:
+            ddrift = float(drift_cur) - float(drift_base)
+        except (ValueError, TypeError):
+            ddrift = None
+    return {
+        "days_available": len(days),
+        "window": n,
+        "base_day": days[-1 - n],
+        "cur_day": days[-1],
+        "dp_up": cur["p_up"] - base["p_up"],
+        "dp_down": cur["p_down"] - base["p_down"],
+        "ddrift": ddrift,
+    }
+
+
 def _check_mc_direction_conflict(signals: list[dict]) -> list[dict]:
     if not ENABLE_MC_CONFLICT_CHECK:
         return signals
@@ -2794,6 +2921,34 @@ def _check_mc_direction_conflict(signals: list[dict]) -> list[dict]:
                 continue
         else:
             s["mc_conflict"] = None
+
+        # ── MC 历史趋势前置条件（2026-12-03）──
+        # 当日快照无冲突时，再看近 N 日反向概率是否在"拐头走强"：单点给水平，
+        # 序列给拐头。命中 → 升级为 MODERATE_HISTORY（默认仅标记 + 日志）。
+        if s.get("mc_conflict") is None:
+            hist = _fetch_mc_history_trend(pair)
+            if hist is not None:
+                s["mc_hist_dp_up"] = round(hist["dp_up"], 2)
+                s["mc_hist_d_drift"] = (
+                    round(hist["ddrift"], 2) if hist["ddrift"] is not None else None
+                )
+                rev_delta = hist["dp_up"] if action == "SELL" else hist["dp_down"]
+                if rev_delta >= MC_HISTORY_PROB_DELTA_PCT:
+                    s["mc_conflict"] = "MODERATE_HISTORY"
+                    _dr = (
+                        f"{hist['ddrift']:+.2f}" if hist["ddrift"] is not None else "n/a"
+                    )
+                    print(
+                        f"  [MC HIST] {action} {pair} | 反向概率{hist['window']}日 "
+                        f"{rev_delta:+.1f}pt (Δp_up={hist['dp_up']:+.1f}, "
+                        f"Δdrift={_dr}) [{hist['base_day']}→{hist['cur_day']}]"
+                    )
+                    if MC_HISTORY_ENFORCE_BLOCK:
+                        print(
+                            f"    🚫 BLOCKED: MC HISTORY 拐头 {pair} "
+                            f"(ENFORCE_BLOCK=True)"
+                        )
+                        continue
         remaining.append(s)
     return remaining
 
@@ -4547,9 +4702,24 @@ def _adjusted_components(
     dom_ratio = _pair_dominance_ratio(pair, global_scores, group_medians)
     norm_dom = min(dom_ratio / _NORM_DOM_DENOM, 1.0) if _NORM_DOM_DENOM > 0 else 1.0
 
+    # ML 进打分系统（2026-12-03）：置信度（中性 0.5）作为中性乘子并入 adjusted_score。
+    # ml_mult = 1 + ML_SCORE_WEIGHT × (ml_conf − 0.5) × 2 → 范围 [1−W, 1+W]。
+    # 关闭/缺失/未训练 → ml_conf=0.5 → ml_mult=1.0（零行为变化）。
+    _ml_on = bool(getattr(_config_bot, "ML_SCORE_ENABLED", False))
+    _ml_w = float(getattr(_config_bot, "ML_SCORE_WEIGHT", 0.0))
+    _ml_raw = sig.get("ml_confidence")
+    _ml_conf = float(_ml_raw) if (_ml_on and _ml_raw is not None) else 0.5
+    ml_mult = 1.0 + _ml_w * (_ml_conf - 0.5) * 2.0
+
     report = _GLOBAL_REPORT_28
     if not (_S28_AVAILABLE and report is not None) or "_" not in pair:
-        return (float(norm_dom), float(norm_dom), 1.0, 0.5, float(dom_ratio))
+        return (
+            float(norm_dom * ml_mult),
+            float(norm_dom),
+            1.0,
+            0.5,
+            float(dom_ratio),
+        )
 
     base, quote = pair.split("_")
     pair_consistency = float(report.ccy_consistency.get(base, 1.0)) * float(
@@ -4562,7 +4732,8 @@ def _adjusted_components(
     w_dom = float(getattr(_config_bot, "WEIGHT_DOMINANCE", 0.50))
     w_cons = float(getattr(_config_bot, "WEIGHT_CONSISTENCY", 0.30))
     w_pur = float(getattr(_config_bot, "WEIGHT_PURITY", 0.20))
-    adj = w_dom * norm_dom + w_cons * pair_consistency + w_pur * dir_purity
+    base_adj = w_dom * norm_dom + w_cons * pair_consistency + w_pur * dir_purity
+    adj = base_adj * ml_mult
     return (
         float(adj),
         float(norm_dom),
@@ -4729,19 +4900,26 @@ def _pick_global_basket(
         if (_S28_AVAILABLE and _GLOBAL_REPORT_28 is not None)
         else "OFF/fallback→norm_dom"
     )
+    _ml_scoring_on = bool(getattr(_config_bot, "ML_SCORE_ENABLED", False))
+    _ml_w_disp = float(getattr(_config_bot, "ML_SCORE_WEIGHT", 0.0))
     print(
         f"\n[RANKING] adjusted_score (enabled={_pair_sel}, STRENGTH28={_s28_state}) "
         f"= {float(getattr(_config_bot,'WEIGHT_DOMINANCE',0.5)):.2f}×norm_dom "
         f"+ {float(getattr(_config_bot,'WEIGHT_CONSISTENCY',0.3)):.2f}×pair_consistency "
-        f"+ {float(getattr(_config_bot,'WEIGHT_PURITY',0.2)):.2f}×dir_purity"
+        f"+ {float(getattr(_config_bot,'WEIGHT_PURITY',0.2)):.2f}×dir_purity "
+        f"× ml_mult(ML_SCORE_ENABLED={_ml_scoring_on}, W={_ml_w_disp:.2f})"
     )
     for _i, _e in enumerate(all_entries, 1):
         _sig = _e["signal"]
         _adj, _nd, _cons, _pur, _dom = _comp[id(_e)]
+        _mlraw = _sig.get("ml_confidence")
+        _mlc = float(_mlraw) if (_ml_scoring_on and _mlraw is not None) else 0.5
+        _mlmult = 1.0 + _ml_w_disp * (_mlc - 0.5) * 2.0 if _ml_scoring_on else 1.0
         print(
             f"  [RANKING] {_sig.get('pair',''):<7} {_sig.get('action',''):<4} — "
             f"adj={_adj:.2f} norm_dom={_nd:.2f} consistency={_cons:.2f} "
-            f"purity={_pur:.2f} (dom={_dom:.2f}) → RANK #{_i}"
+            f"purity={_pur:.2f} (dom={_dom:.2f}) ml={_mlc:.2f}×{_mlmult:.2f} "
+            f"→ RANK #{_i}"
         )
 
     # T3 主题日志：THEME（强/弱簇 TOP-N 入选/淘汰）+ NEUTRAL（独立不占名额）

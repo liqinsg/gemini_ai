@@ -35,9 +35,12 @@ cycle instead of requiring a process restart, matching how the rest of
 the switch-gated flags (NewsFilter, ENABLE_ATR_SLTP) are expected to
 behave.
 
-NOT yet wired into custom_strategy.py or scheduled_runner.py — this is
-a standalone draft. See the two call sites above for how to plug it in
-once you're happy with the holdout numbers it logs on first training.
+Wired into the live pipeline (2026-12-03): should_avoid_pair() is called as
+an entry gate in custom_strategy_v3.py, and get_confidence() feeds the
+ranking multiplier in scheduled_runner_v3._adjusted_components
+(config_bot.ML_SCORE_ENABLED / ML_SCORE_WEIGHT). The hard gate is
+neutralized by default (config.ML_MIN_CONFIDENCE = 0.0), so ML enters the
+scoring system rather than dropping signals.
 """
 
 from datetime import datetime, timedelta

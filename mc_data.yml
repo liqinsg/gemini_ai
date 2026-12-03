@@ -13,32 +13,32 @@ monthly_forecast: 12 #24
 
 # Pairs List (Clean Symbols)
 pairs:
-  - EURUSD
-  - GBPUSD
-  - AUDUSD
-  - USDCHF
-  - NZDUSD
-  - USDCAD
-  - EURGBP
-  - USDJPY
-  - EURJPY
-  - GBPJPY
+  - AUDCAD
+  - AUDCHF
   - AUDJPY
+  - AUDNZD
+  - AUDUSD
+  - CADCHF
   - CADJPY
   - CHFJPY
-  - NZDJPY
-  - GBPAUD
-  - EURCHF
-  - AUDCHF
-  - CADCHF
-  - NZDCHF
-  - GBPCHF
   - EURAUD
-  - EURNZD
-  - GBPNZD
-  - AUDNZD
-  - NZDCAD
-  - GBPCAD
   - EURCAD
-  - AUDCAD
+  - EURCHF
+  - EURGBP
+  - EURJPY
+  - EURNZD
+  - EURUSD
+  - GBPAUD
+  - GBPCAD
+  - GBPCHF
+  - GBPJPY
+  - GBPNZD
+  - GBPUSD
+  - NZDCAD
+  - NZDCHF
+  - NZDJPY
+  - NZDUSD
+  - USDCAD
+  - USDCHF
+  - USDJPY
 
