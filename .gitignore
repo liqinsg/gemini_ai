@@ -229,8 +229,8 @@ venv/
 Miniforge3-Linux-x86_64.sh
 logs/*
 daily_results/*
-prod_data/
-prod_logs/
+prod_data
+prod_logs
 state/open_clusters.json
 archive_config/
 archives/
