@@ -1,0 +1,98 @@
+{
+  "n_candidates": 1824,
+  "n_resolved": 988,
+  "mean_r": -0.82832995951417,
+  "win_rate": 0.10772357723577236,
+  "outcome_status": {
+    "sl": 878,
+    "open": 836,
+    "tp": 110
+  },
+  "policy": {
+    "STRONG_MOMENTUM": {
+      "gate": "none",
+      "size": 1.0,
+      "stop": 1.0
+    },
+    "NEUTRAL": {
+      "gate": "baseline",
+      "size": 0.75,
+      "stop": 1.0
+    },
+    "CONSOLIDATION": {
+      "gate": "strict",
+      "size": 0.5,
+      "stop": 1.2
+    }
+  },
+  "strength_min": 0.3,
+  "cost_R_full": {
+    "STRONG_MOMENTUM": {
+      "STRONG_MOMENTUM": 0.0,
+      "NEUTRAL": 0.23682879377431906,
+      "CONSOLIDATION": 0.7083333333333334
+    },
+    "NEUTRAL": {
+      "STRONG_MOMENTUM": -0.059186390532544375,
+      "NEUTRAL": 0.0,
+      "CONSOLIDATION": 0.4583333333333333
+    },
+    "CONSOLIDATION": {
+      "STRONG_MOMENTUM": -0.16402366863905324,
+      "NEUTRAL": -0.6878988326848249,
+      "CONSOLIDATION": 0.0
+    }
+  },
+  "cost_R_normalized": {
+    "STRONG_MOMENTUM": {
+      "STRONG_MOMENTUM": 0.0,
+      "NEUTRAL": 0.2495566901473184,
+      "CONSOLIDATION": 0.746401311135049
+    },
+    "NEUTRAL": {
+      "STRONG_MOMENTUM": -0.06236724634565954,
+      "NEUTRAL": 0.0,
+      "CONSOLIDATION": 0.48296555426385523
+    },
+    "CONSOLIDATION": {
+      "STRONG_MOMENTUM": -0.17283879717087552,
+      "NEUTRAL": -0.7248685985565501,
+      "CONSOLIDATION": 0.0
+    }
+  },
+  "cost_gate_only": {
+    "STRONG_MOMENTUM": {
+      "STRONG_MOMENTUM": 0.0,
+      "NEUTRAL": 0.0,
+      "CONSOLIDATION": 0.4166666666666667
+    },
+    "NEUTRAL": {
+      "STRONG_MOMENTUM": 0.0,
+      "NEUTRAL": 0.0,
+      "CONSOLIDATION": 0.4166666666666667
+    },
+    "CONSOLIDATION": {
+      "STRONG_MOMENTUM": 0.015207100591715978,
+      "NEUTRAL": -0.8995460440985732,
+      "CONSOLIDATION": 0.0
+    }
+  },
+  "proposed_integer": {
+    "STRONG_MOMENTUM": {
+      "STRONG_MOMENTUM": 0,
+      "NEUTRAL": 1,
+      "CONSOLIDATION": 4
+    },
+    "NEUTRAL": {
+      "STRONG_MOMENTUM": 0,
+      "NEUTRAL": 0,
+      "CONSOLIDATION": 3
+    },
+    "CONSOLIDATION": {
+      "STRONG_MOMENTUM": 0,
+      "NEUTRAL": 0,
+      "CONSOLIDATION": 0
+    }
+  },
+  "r_scale": 0.9489979757085021
+}

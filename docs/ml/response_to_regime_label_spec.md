@@ -157,3 +157,30 @@ The v0.2 resolution (replicate the shipped tie instead of prescribing NEUTRAL) i
 > On an equal count, the shipped `_get_group_mc_regime` returns the regime **first encountered in `group_pairs` iteration order** (Counter insertion order). Evaluation replicates this exactly.
 
 With that one-line fix, **P0-1 `regime_label_spec.md` v0.2 is locked**, and `build_features.py` / label-distribution / leakage-test scaffolds can start.
+
+---
+
+## H. v0.3 — P0-3 outcome & lock
+
+**Verdict: LOCKED v0.3.** Two substantive changes came out of P0-3 empirical work; everything else in
+§1–§9 stands.
+
+1. **CONSOLIDATION thresholds retuned** (§3). The v0.2 bounds were structurally unreachable — `R ≤ 1.0`
+   sits below the 5th percentile of the forward range, so CONSOLIDATION collapsed to ~1.5 %. New values:
+   `RV_percentile ≤ 40 AND D ≤ 0.75 AND R ≤ 2.4` → daily 36.3 / 39.6 / 24.1 %, weekly 40.1 / 37.5 / 22.4 %
+   (distribution gate PASS).
+
+2. **§6.1 self-transition gate revised** (new Decision #9). The v0.2 **stride-H 65–85 %** target is
+   **retired**. The horizon scan (`ml/out/h_scan.csv`) shows the stride-H self-transition rate ≈ the
+   corresponding class share at every H — H=5: 38.9/44.9/30.7 vs shares 36.3/39.6/24.1; H=20: 21.1/69.6/0.0
+   vs shares 24.8/71.2/4.0 — i.e. the forward label is **~memoryless across independent windows**, and
+   lengthening H **worsens** both balance and persistence. Replaced by a **daily-sampling ≥ 65 %**
+   anti-jitter floor; genuine regime persistence is now validated **downstream** via the model's
+   out-of-sample balanced accuracy (§6.2/§6.3), not by a raw self-transition threshold.
+
+3. **Decision #5 (cost matrix)** marked **ACCEPTED** with proxy-weighted costs
+   (`ml/out/v3/regime_eval.md`); real-trade validation is pending production logs (see
+   `docs/ml/prod_handoff.md` §2.4 and spec §9).
+
+**Code aligned**: `LabelParams` defaults now equal the v0.3 values (`ml/regime_labels.py`);
+`pytest tests/test_regime_eval.py tests/test_pipeline.py` → **21 passed**.

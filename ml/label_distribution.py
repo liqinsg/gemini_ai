@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from regime_labels import REGIMES, LabelParams, classify, persistence_filter, runs_of
+from regime_labels import REGIMES, LabelParams, classify, clean_regime, persistence_filter, runs_of
 
 NEUTRAL_MAX_PCT = 40.0   # spec section 6.1
 MIN_CLASS_PCT = 8.0
@@ -120,6 +120,7 @@ def sensitivity(df: pd.DataFrame, p: LabelParams, base: pd.Series) -> pd.DataFra
 def static_agreement(v: pd.DataFrame, path: Path) -> tuple[pd.DataFrame, float, int]:
     s = pd.read_csv(path)
     s["timestamp"] = pd.to_datetime(s["timestamp"], utc=True)
+    s["mc_regime"] = s["mc_regime"].map(clean_regime)   # normalise BEFORE comparing
     s = s.sort_values("timestamp")
     left = v[["pair", "close_time", "label"]].sort_values("close_time")
     if "pair" in s.columns:
@@ -128,7 +129,8 @@ def static_agreement(v: pd.DataFrame, path: Path) -> tuple[pd.DataFrame, float, 
     else:
         m = pd.merge_asof(left, s.rename(columns={"timestamp": "close_time"}), on="close_time")
     m = m.dropna(subset=["mc_regime"])
-    conf = pd.crosstab(m["label"], m["mc_regime"])
+    conf = pd.crosstab(m["label"], m["mc_regime"]).reindex(
+        index=list(REGIMES), columns=list(REGIMES), fill_value=0)
     agree = float((m["label"] == m["mc_regime"]).mean() * 100) if len(m) else float("nan")
     return conf, agree, len(m)
 
@@ -238,9 +240,9 @@ def main(argv=None):
 
     if a.static_regimes:
         conf, agree, n = static_agreement(v, a.static_regimes)
-        sec += ["## 7. Agreement with static mc_data.yml regimes",
-                f"Rows compared: {n:,} | exact agreement: {agree:.1f}%",
-                "Rows = new label, columns = static regime (counts).", md_table(conf, fmt="{:.0f}"), ""]
+        sec += ["## 7. Agreement with the production MC snapshot regimes",
+                f"Rows compared: {n:,} | agreement: {agree:.1f}% (both sides normalised via clean_regime)",
+                "Rows = new label, columns = MC snapshot regime (counts).", md_table(conf, fmt="{:.0f}"), ""]
 
     sample = spot_sample(v)
     sample.to_csv(a.outdir / "spot_check_sample.csv", index=False)

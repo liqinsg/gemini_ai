@@ -1,4 +1,4 @@
-"""Reference implementation of regime_label_spec.md (v0.2).
+"""Reference implementation of regime_label_spec.md (v0.3).
 
 Bar cadence is configurable via LabelParams.cadence (default daily "1D"); the
 weekly case "1W" works through the same code path. bars_per_day is DERIVED from
@@ -28,6 +28,28 @@ import pandas as pd
 REGIMES = ("STRONG_MOMENTUM", "NEUTRAL", "CONSOLIDATION")
 DEFAULT_CADENCE = "1D"
 
+# substring probe order, mirrored from scheduled_runner_v3._clean_mc_regime
+_CLEAN_PROBE = ("STRONG_MOMENTUM", "CONSOLIDATION", "NEUTRAL")
+
+
+def clean_regime(raw) -> str:
+    """Normalise an MC regime string to one of :data:`REGIMES`.
+
+    Single source of truth, an exact mirror of ``scheduled_runner_v3._clean_mc_regime``:
+    blank/``None`` -> NEUTRAL; the first probe substring found wins; a leftover
+    "MOMENTUM" -> STRONG_MOMENTUM; otherwise NEUTRAL.
+    """
+    if not raw:
+        return "NEUTRAL"
+    s = str(raw).upper()
+    for key in _CLEAN_PROBE:
+        if key in s:
+            return key
+    if "MOMENTUM" in s:
+        return "STRONG_MOMENTUM"
+    return "NEUTRAL"
+
+
 # bars per trading day, used only to convert RV-history length (in days) to bars
 _BARS_PER_DAY = {"1h": 24.0, "2h": 12.0, "4h": 6.0, "1d": 1.0, "1w": 0.2}
 
@@ -42,9 +64,9 @@ class LabelParams:
     horizon: int = 5                 # H, in label-cadence bars (spec: 5 trading days)
     er_trend: float = 0.35           # STRONG_MOMENTUM: ER >=
     d_trend: float = 1.0             # STRONG_MOMENTUM: D >=   (ATR units)
-    vp_low: float = 30.0             # CONSOLIDATION: RV_percentile <=
-    d_consol: float = 0.5            # CONSOLIDATION: D <=
-    r_consol: float = 1.0            # CONSOLIDATION: R <=
+    vp_low: float = 40.0             # CONSOLIDATION: RV_percentile <=  (P0-3 tuned, spec v0.3)
+    d_consol: float = 0.75           # CONSOLIDATION: D <=
+    r_consol: float = 2.4            # CONSOLIDATION: R <=
     min_dwell: int = 2               # persistence filter (bars)
     rv_hist_days: int = 250          # trailing distribution length for RV_percentile (trading days)
     max_missing_bars: int = 1        # window invalid if more bars missing inside it

@@ -1,0 +1,78 @@
+{
+  "mc_daily_snapshots": 78,
+  "snapshot_date_range": [
+    "2026-09-25",
+    "2026-11-30"
+  ],
+  "snapshot_pairs": [
+    "AUD_JPY",
+    "AUD_USD",
+    "EUR_JPY",
+    "EUR_USD",
+    "GBP_JPY",
+    "GBP_USD",
+    "NZD_USD",
+    "USD_CHF",
+    "USD_JPY"
+  ],
+  "alignments": {
+    "carried": {
+      "rows": 130,
+      "date_range": [
+        "2026-09-25",
+        "2026-11-27"
+      ],
+      "consolidation_base_rate_pct": 30.0,
+      "production_rule": {
+        "tp": 2,
+        "fp": 0,
+        "fn": 37,
+        "precision": 1.0,
+        "recall": 0.0513,
+        "f1": 0.0976,
+        "pred_share_pct": 1.5385
+      },
+      "adopted_rule": {
+        "tp": 12,
+        "fp": 4,
+        "fn": 27,
+        "precision": 0.75,
+        "recall": 0.3077,
+        "f1": 0.4364,
+        "pred_share_pct": 12.3077
+      }
+    },
+    "exact": {
+      "rows": 51,
+      "date_range": [
+        "2026-09-25",
+        "2026-11-26"
+      ],
+      "consolidation_base_rate_pct": 23.53,
+      "production_rule": {
+        "tp": 1,
+        "fp": 0,
+        "fn": 11,
+        "precision": 1.0,
+        "recall": 0.0833,
+        "f1": 0.1538,
+        "pred_share_pct": 1.9608
+      },
+      "adopted_rule": {
+        "tp": 5,
+        "fp": 1,
+        "fn": 7,
+        "precision": 0.8333,
+        "recall": 0.4167,
+        "f1": 0.5556,
+        "pred_share_pct": 11.7647
+      }
+    }
+  },
+  "recommendation": {
+    "band_max": 10.0,
+    "ratio_max": 0.9,
+    "predicate": "abs(p_up - p_down) < 10 and abs(drift) < vol * 0.9",
+    "rationale": "exact-alignment f1-best and within ~0.01 f1 of the carried-alignment f1-best; the strong-momentum gate already consumes ratio>0.7 & dir>60, so widening ratio to 0.9 only reaches the soft-oscillation band the old 0.3 rule missed, lifting CONSOLIDATION recall ~6x (0.05 -> ~0.3) at precision >= 0.75."
+  }
+}
