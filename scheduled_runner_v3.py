@@ -89,9 +89,13 @@ from utils import weak_strength_exit as _weak_exit
 # ---- Stage C 入场影子日志（log-only，独立影子存储）-----------------------
 # 仅追加日志 + 写独立影子状态文件；不改下单逻辑、不碰生产 risk_state.json。
 try:
-    from utils import shadow_entry_log as _shadow_entry
+    from utils import risk_gate_shadow as _risk_gate_shadow
+    _RISK_GATE_SHADOW_ENABLED = _parse_bool_env(
+        os.environ.get("RISK_GATE_SHADOW_ENABLED", "false")
+    )
 except Exception as _shadow_import_err:  # noqa: BLE001
-    _shadow_entry = None
+    _risk_gate_shadow = None
+    _RISK_GATE_SHADOW_ENABLED = False
     print(f"[SHADOW] import failed (non-fatal): {_shadow_import_err}")
 
 # ---- P1: 28 对横截面强弱观察层（默认开；只提供强弱分与排序乘子，不直接下单）----
@@ -480,8 +484,7 @@ def _shadow_record_decision(
     pair, action, entry, stop_loss, take_profit, **kwargs
 ) -> None:
     """记录一次放行到下单前的完整入场决策链（log-only，永不抛异常）。"""
-    if _shadow_entry is None:
-        return
+    if _RISK_GATE_SHADOW_ENABLED and _risk_gate_shadow:
     try:
         _shadow_entry.record_entry_decision(
             cycle_id=_SHADOW_CYCLE_ID,
@@ -7991,7 +7994,7 @@ def run_cycle(dry_run: bool = None):
         _weakest_score = float(_global_scores[_weakest_ccy])
     # ---- Stage C 影子日志：周期级汇总（持仓/止损 + 同周期多笔累计）----------
     # 复用本周期已抓取的 broker 快照（不新增任何 broker 调用）。
-    if _shadow_entry is not None:
+    if _RISK_GATE_SHADOW_ENABLED and _risk_gate_shadow:
         try:
             _shadow_entry.record_cycle(
                 cycle_id=_SHADOW_CYCLE_ID,

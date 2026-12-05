@@ -62,7 +62,7 @@ def log_entry(source, account_id, pair, action, units, fetch_trades, fetch_candl
         direction = {"BUY": "long", "SELL": "short"}.get(str(action).upper())
         nav, day_start, peak, nav_note = observe_nav(account_id, fetch_nav)
         held = {k: v for k, v in positions.items() if v != 0}
-        closes = _closes(sorted(set(held) | {pair}), fetch_candles) if held else None
+        closes = _closes(sorted(set(held.keys()) | {pair}), fetch_candles)
         result = pre_entry_gate(pair, direction, units, closes, held, nav, day_start, peak,
                                 calendar=[], dry_run=True)
         _append({"time": datetime.now(timezone.utc).isoformat(), "source": source,

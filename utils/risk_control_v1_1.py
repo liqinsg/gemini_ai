@@ -130,32 +130,40 @@ def get_event_mode(now: datetime, event_calendar: List[Dict]) -> Tuple[bool,floa
     return False, 1.0, 99, ""
 
 def validate_new_order(instrument: str, direction: str, notional: float,
-                      group_limits: Dict, current_positions: Dict) -> Tuple[bool,str]:
+                      group_limits: Dict, current_positions: Dict, 
+                      check_exposure: bool, check_correlation: bool) -> Tuple[bool,str]:
     if instrument not in STANDARD_28:
         # Allow but warn - you said no CNH, so this catches hallucinated pairs
         return False, f"Instrument {instrument} not in standard 28 list"
     
-    groups = identify_group(instrument)
-    for g in groups:
-        if g in group_limits.get("blocked_groups", []):
-            return False, f"Group {g} at max exposure ({MAX_PAIRS_PER_GROUP[g]})"
+    if check_exposure:
+        groups = identify_group(instrument)
+        for g in groups:
+            if g in group_limits.get("blocked_groups", []):
+                return False, f"Group {g} at max exposure ({MAX_PAIRS_PER_GROUP[g]})"
     
-    # Correlation block: if highly correlated pair already open same direction
-    for a,b,_ in group_limits.get("high_corr_pairs", []):
-        if instrument in (a,b):
-            other = b if instrument==a else a
-            if other in current_positions and current_positions[other]* (1 if direction=="long" else -1) >0:
-                return False, f"High correlation block with {other}"
+    if check_correlation:
+        # Correlation block: if highly correlated pair already open same direction
+        for a,b,_ in group_limits.get("high_corr_pairs", []):
+            if instrument in (a,b):
+                other = b if instrument==a else a
+                if other in current_positions and current_positions[other]* (1 if direction=="long" else -1) >0:
+                    return False, f"High correlation block with {other}"
     return True, "OK"
 
 def pre_entry_gate(instrument: str, direction: str, notional: float,
                    prices_df: pd.DataFrame, current_positions: Dict,
                    equity_history: List[float], event_calendar: List[Dict],
-                   group_pnl: Optional[Dict]=None) -> Dict:
+                   group_pnl: Optional[Dict]=None,
+                   check_exposure: bool = True, check_correlation: bool = True,
+                   check_events: bool = True) -> Dict:
     """Master gate - returns dict with allowed bool"""
     now_sgt = datetime.now(SGT)
     group_limits = check_currency_group_limits(prices_df, current_positions)
-    event_active, event_mult, max_pairs, event_name = get_event_mode(now_sgt, event_calendar)
+    if check_events:
+        event_active, event_mult, max_pairs, event_name = get_event_mode(now_sgt, event_calendar)
+    else:
+        event_active, event_mult, max_pairs, event_name = False, 1.0, 99, ""
     dd_status = check_drawdown_status(equity_history, group_pnl)
     
     # Group halt
@@ -164,7 +172,9 @@ def pre_entry_gate(instrument: str, direction: str, notional: float,
         if g in dd_status["halted_groups"]:
             return {"allowed": False, "reason": f"HALTED group {g} daily loss limit", "checks": {"correlation": group_limits, "drawdown": dd_status, "event": event_name}}
     
-    ok, msg = validate_new_order(instrument, direction, notional, group_limits, current_positions)
+    # Validate exposure and correlation based on flags
+    ok, msg = validate_new_order(instrument, direction, notional, group_limits, current_positions, 
+                                 check_exposure=check_exposure, check_correlation=check_correlation)
     if not ok:
         return {"allowed": False, "reason": f"REJECTED {msg}", "checks": {"correlation": group_limits, "drawdown": dd_status}}
     

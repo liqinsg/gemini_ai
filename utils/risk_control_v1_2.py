@@ -1,9 +1,14 @@
 """OANDA 28-pair pre-entry risk gate v1.2 (demo). Pure functions; caller supplies state."""
 from datetime import datetime, timedelta, timezone
 import math
+import os
 import pandas as pd
 
 DRY_RUN = True                      # True = never blocks or resizes, only reports
+_CHECK_DRAWDOWN = os.environ.get("RISK_GATE_CHECK_DRAWDOWN", "false").lower() in ("1", "true", "t", "yes", "y", "on")
+_CHECK_EXPOSURE = os.environ.get("RISK_GATE_CHECK_EXPOSURE", "true").lower() in ("1", "true", "t", "yes", "y", "on")
+_CHECK_CORRELATION = os.environ.get("RISK_GATE_CHECK_CORRELATION", "true").lower() in ("1", "true", "t", "yes", "y", "on")
+_CHECK_EVENTS = os.environ.get("RISK_GATE_CHECK_EVENTS", "true").lower() in ("1", "true", "t", "yes", "y", "on")
 CORR_THRESHOLD = 0.85
 CORR_WINDOW = 50                    # returns
 MAX_PRICE_AGE = timedelta(hours=2)  # age of last completed H1 bar's timestamp
@@ -113,26 +118,30 @@ def pre_entry_gate(instrument, direction, units, closes, positions, nav, day_sta
             if instrument not in STANDARD_28:
                 reasons.append(f"{instrument} not in the 28-pair whitelist")
             else:
-                reasons += group_violations(instrument, side, positions)
-                reasons += correlation_violations(instrument, side, positions, closes, now)
-            dd = drawdown_status(nav, day_start_nav, peak_nav)
-            if dd is None:
-                reasons.append("NAV data missing or invalid")
-            else:
-                mult = dd["multiplier"]
-                if dd["daily_halt"]:
-                    reasons.append("account daily loss limit")
-                for ccy in instrument.split("_"):
-                    if (group_pnl or {}).get(ccy, 0) <= -DAILY_LOSS_LIMIT * day_start_nav:
-                        reasons.append(f"{ccy} daily loss limit")
-            try:
-                event = active_event(now, calendar)
-                if event:
-                    mult *= EVENT_MULT
-                    if instrument not in positions and len(positions) >= EVENT_MAX_POSITIONS:
-                        reasons.append(f"position cap during {event}")
-            except (KeyError, TypeError, ValueError) as e:
-                reasons.append(f"event calendar error: {e}")
+                if _CHECK_EXPOSURE:
+                    reasons += group_violations(instrument, side, positions)
+                if _CHECK_CORRELATION:
+                    reasons += correlation_violations(instrument, side, positions, closes, now)
+            if _CHECK_DRAWDOWN:
+                dd = drawdown_status(nav, day_start_nav, peak_nav)
+                if dd is None:
+                    reasons.append("NAV data missing or invalid")
+                else:
+                    mult = dd["multiplier"]
+                    if dd["daily_halt"]:
+                        reasons.append("account daily loss limit")
+                    for ccy in instrument.split("_"):
+                        if (group_pnl or {}).get(ccy, 0) <= -DAILY_LOSS_LIMIT * day_start_nav:
+                            reasons.append(f"{ccy} daily loss limit")
+            if _CHECK_EVENTS:
+                try:
+                    event = active_event(now, calendar)
+                    if event:
+                        mult *= EVENT_MULT
+                        if instrument not in positions and len(positions) >= EVENT_MAX_POSITIONS:
+                            reasons.append(f"position cap during {event}")
+                except (KeyError, TypeError, ValueError) as e:
+                    reasons.append(f"event calendar error: {e}")
 
     would_allow = not reasons
     would_mult = mult if would_allow else 0.0
