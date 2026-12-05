@@ -1015,6 +1015,13 @@ class BaseCurrencyTrendStrategy(Strategy):
                 )
                 if plan is None:
                     print("    → Skip: invalid W-structure SL/TP (structure/R:R)")
+                    try:  # print-only diagnostic
+                        from utils.w_sltp_diag import explain as _w_explain
+                        _w_explain(self, pair, direction,
+                                   prices["ask"] if direction == "BUY" else prices["bid"],
+                                   w_low, w_high, w_atr, weekly_levels["support"], weekly_levels["resistance"])
+                    except Exception as _w_exc:
+                        print(f"    [W-DIAG] unavailable (non-fatal): {_w_exc}")
                     _skip_reasons["invalid_w_sltp"] = (
                         _skip_reasons.get("invalid_w_sltp", 0) + 1
                     )

@@ -5659,6 +5659,16 @@ def _execute_single_signal(
         dlot_reason=_dlot_info.get("reason"),
     )
 
+    try:  # log-only risk gate
+        from utils import risk_gate_shadow as _rgs
+        from utils import risk_budget as _rgs_rb
+        _rgs.log_entry(
+            "entry", _account_id, pair, action, _order_units,
+            _all_open_trades_snapshot, _fetch_h1_candles_risk, _rgs_rb.fetch_nav,
+        )
+    except Exception as _rgs_exc:
+        print(f"  [RISK_GATE] unavailable (non-fatal): {_rgs_exc}")
+
     _exec_res = _trading_core.execute_market_trade(
         instrument=pair,
         action=action,
@@ -6366,6 +6376,16 @@ def _mc_min_position_topup_scan_v31(
                 },
                 strategy_tag=(rec.get("raw_tag") or f"MC-TOPUP_{instr}"),
             )
+            try:  # log-only risk gate
+                from utils import risk_gate_shadow as _rgs
+                from utils import risk_budget as _rgs_rb
+                _rgs.log_entry(
+                    "topup", _account_id, instr, side, add_units,
+                    _all_open_trades_snapshot, _fetch_h1_candles_risk, _rgs_rb.fetch_nav,
+                )
+            except Exception as _rgs_exc:
+                print(f"  [RISK_GATE] unavailable (non-fatal): {_rgs_exc}")
+
             _res = _trading_core.execute_market_trade(
                 instrument=instr,
                 action=side,
@@ -7260,6 +7280,12 @@ def run_cycle(dry_run: bool = None):
 
     # Stage C 影子日志：为本周期生成 cycle_id 并重置信号序号（log-only）。
     _shadow_cycle_new()
+    try:  # risk gate: record day-start / peak NAV every cycle
+        from utils import risk_gate_shadow as _rgs
+        from utils import risk_budget as _rgs_rb
+        _rgs.observe_nav(_account_id, _rgs_rb.fetch_nav)
+    except Exception as _rgs_exc:
+        print(f"  [RISK_GATE] unavailable (non-fatal): {_rgs_exc}")
 
     # Resolve cycle-level configuration ONCE.  _strategy_groups / TRADE_JPY /
     # STRENGTH_PAIRS are immutable for the duration of the cycle, so re-reading
