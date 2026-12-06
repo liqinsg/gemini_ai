@@ -93,7 +93,7 @@ def main():
             a = client.request(oa.AccountSummary(account_id)).get("account", {})
             print(f"    Currency       : {a.get('currency', '?')}")
             print(f"    Balance        : {a.get('balance', '?')}")
-            print(f"    NAV            : {a.get('nav', '?')}")
+            print(f"    NAV            : {a.get('NAV', '?')}")
             print(f"    UnrealizedPL   : {a.get('unrealizedPL', '?')}")
             print(f"    Margin Used    : {a.get('marginUsed', '?')}")
             print(f"    Margin Avail   : {a.get('marginAvailable', '?')}")

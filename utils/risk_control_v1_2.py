@@ -150,3 +150,142 @@ def pre_entry_gate(instrument, direction, units, closes, positions, nav, day_sta
             "would_allow": would_allow, "would_multiplier": would_mult,
             "reduce_only": reducing, "dry_run": dry_run,
             "reason": "; ".join(reasons) or "OK"}
+
+def calculate_position_size_from_risk(
+    account_nav: float,
+    risk_per_trade_percentage: float,
+    stop_loss_pips: float,
+    pip_value_in_account_currency: float,
+) -> int:
+    """
+    Calculates position size based on account NAV, risk percentage, and stop loss.
+    """
+    if (
+        account_nav <= 0
+        or risk_per_trade_percentage <= 0
+        or stop_loss_pips <= 0
+        or pip_value_in_account_currency <= 0
+    ):
+        return 0
+
+    risk_amount_in_account_currency = account_nav * (risk_per_trade_percentage / 100.0)
+    single_pip_loss_in_account_currency = stop_loss_pips * pip_value_in_account_currency
+    
+    if single_pip_loss_in_account_currency <= 0:
+        return 0
+        
+    units = risk_amount_in_account_currency / single_pip_loss_in_account_currency
+    return int(units)
+
+import sys
+import os
+from typing import Dict, Any, List, Optional
+
+# Add project root to the Python path
+project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
+
+from utils.weak_strength_exit import compute_weak_exit_plan, support_score
+from risk_engine_v22 import RiskManagementRunner, CompleteCandleFilter
+
+from utils.strategy_helpers import check_ma5_cross, check_macd_histogram
+
+class ExitArbitrator:
+    def __init__(self, trading_core, risk_engine_config, early_exit_config):
+        self.trading_core = trading_core
+        self.risk_engine_runner = RiskManagementRunner(
+            broker_adapter=trading_core,
+            state_path=risk_engine_config.get("STATE_PATH", "./risk_state.json")
+        )
+        self.weak_strength_config = risk_engine_config.get("WEAK_STRENGTH_EXIT", {})
+        self.early_exit_config = early_exit_config
+
+    def arbitrate(self, trade: Dict[str, Any], open_trades: List[Dict[str, Any]], strength_scores: Dict[str, float], global_scores: Dict[str, float]) -> Optional[str]:
+        """
+        Arbitrates between different exit signals and returns a reason string if an exit is decided.
+        Priority:
+        1. Weak-Strength Exit
+        2. Trend Reversal Exit (5 Gates Model)
+        """
+        # 1. Check for Weak-Strength Exit
+        if self.weak_strength_config.get("ENABLED", False):
+            positions_for_weak_exit = [
+                {
+                    "trade_id": t["id"],
+                    "instrument": t["instrument"],
+                    "quote": t["instrument"].split("_")[1],
+                    "side": "BUY" if float(t["currentUnits"]) > 0 else "SELL",
+                    "support": support_score(strength_scores, t["instrument"], "BUY" if float(t["currentUnits"]) > 0 else "SELL"),
+                    "age_min": (self.trading_core.get_utc_now() - self.trading_core.parse_time(t["openTime"])).total_seconds() / 60.0
+                }
+                for t in open_trades
+            ]
+            weak_exit_plan = compute_weak_exit_plan(positions_for_weak_exit, self.weak_strength_config)
+            if trade["id"] in weak_exit_plan.get("close_ids", []):
+                return f"WEAK_STRENGTH_EXIT: {weak_exit_plan}"
+
+        # 2. Check for Trend Reversal Exit (5 Gates Model)
+        ee_cfg = self.early_exit_config
+        
+        # Gate 0: MIN-HOLD
+        min_hold_min = ee_cfg.get("MIN_HOLD_MIN", 180)
+        open_dt = self.trading_core.parse_time(trade.get("openTime"))
+        if open_dt:
+            age_min = (self.trading_core.get_utc_now() - open_dt).total_seconds() / 60.0
+            if age_min < min_hold_min:
+                return None # Not old enough
+
+        # Gate 1: STRENGTH reversal
+        gate1_ok = False
+        rev_abs_min = ee_cfg.get("STRENGTH_REV_ABS", 0.3)
+        open_score = trade.get("clientExtensions", {}).get("comment", {}).get("open_strength_score")
+        if open_score and global_scores:
+            instrument = trade.get("instrument")
+            base_ccy, quote_ccy = instrument.split("_")
+            current_score = global_scores.get(base_ccy, 0) - global_scores.get(quote_ccy, 0)
+            
+            sign_flip = (open_score > 0.0 and current_score < 0.0) or (open_score < 0.0 and current_score > 0.0)
+            if sign_flip and abs(current_score) >= rev_abs_min:
+                gate1_ok = True
+        
+        if not gate1_ok:
+            return None # Strength has not reversed
+
+        # Gate 4: P/L rule
+        allow_at_loss = ee_cfg.get("ALLOW_AT_LOSS", False)
+        if not allow_at_loss and float(trade.get("unrealizedPL", 0)) < 0:
+            return None # Not allowed to close at a loss
+
+        # Gate 2: MA aligned against side
+        gate2_ok = False
+        ma_req = ee_cfg.get("MA_REQ_NORMAL", 2)
+        tf_ma = ee_cfg.get("TF_MA", ["D", "H4", "H1", "M30"])
+        ma_align = check_ma5_cross(trade.get("instrument"), require_aligned=ma_req, timeframes=tf_ma)
+        if ma_align:
+            side = "BUY" if float(trade.get("currentUnits", 0)) > 0 else "SELL"
+            if (side == "BUY" and ma_align == "SELL") or (side == "SELL" and ma_align == "BUY"):
+                gate2_ok = True
+
+        if not gate2_ok:
+            return None # MA is not aligned against the trade
+
+        # Gate 3: MACD histogram opposite on >=N TFs
+        gate3_ok = False
+        tf_macd = ee_cfg.get("TF_MACD", ["D", "H4", "H1"])
+        macd_agree_min = ee_cfg.get("MACD_AGREE_TF", 2)
+        macd_info = check_macd_histogram(trade.get("instrument"), timeframes=tf_macd)
+        if macd_info:
+            side = "BUY" if float(trade.get("currentUnits", 0)) > 0 else "SELL"
+            opposite_count = 0
+            for tf, macd_side in macd_info.items():
+                if (side == "BUY" and macd_side == "SELL") or (side == "SELL" and macd_side == "BUY"):
+                    opposite_count += 1
+            if opposite_count >= macd_agree_min:
+                gate3_ok = True
+
+        if not gate3_ok:
+            return None # MACD is not aligned against the trade
+
+        # All gates passed, so we can exit
+        return "EARLY_EXIT_MODEL"

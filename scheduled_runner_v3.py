@@ -36,6 +36,7 @@ from risk_engine_v22 import (
     ReconcileStatus,
     TradeState,
 )
+from utils.risk_control_v1_2 import ExitArbitrator
 from utils.trading_core import get_candles as _get_oanda_candles_raw
 from utils.trading_core_v2 import TradingCore
 from config_oanda import is_market_open as _oanda_is_market_open
@@ -339,6 +340,65 @@ _trading_core = TradingCore(
     dry_run=_dry_run_val,
     market_closed=_market_closed_val,
 )
+
+# --- Exit Arbitration ---
+# Initialize the ExitArbitrator
+# TODO: The risk_engine_config should be loaded from a config file
+risk_engine_config = {
+    "STATE_PATH": "./risk_state.json",
+    "WEAK_STRENGTH_EXIT": {
+        "ENABLED": True,
+        "SHADOW": True,
+        "N": 1,
+        "MIN_GROUP_SIZE": 2,
+    }
+}
+
+early_exit_config = _config_bot.EARLY_EXIT_CONFIG
+
+exit_arbitrator = ExitArbitrator(_trading_core, risk_engine_config, early_exit_config)
+
+# --- NAV & Risk Management ---
+_account_summary = _trading_core.get_account_summary()
+_account_nav = float(_account_summary.get("NAV", 0.0))
+print(f"[RISK] Account NAV: {_account_nav}")
+
+# --- Exit Arbitration ---
+# Initialize the ExitArbitrator
+# TODO: The risk_engine_config should be loaded from a config file
+risk_engine_config = {
+    "STATE_PATH": "./risk_state.json",
+    "WEAK_STRENGTH_EXIT": {
+        "ENABLED": True,
+        "SHADOW": True,
+        "N": 1,
+        "MIN_GROUP_SIZE": 2,
+    }
+}
+exit_arbitrator = ExitArbitrator(_trading_core, risk_engine_config)
+
+# --- Shadow Telemetry for Risk-Based Position Sizing ---
+from utils.risk_control_v1_2 import calculate_position_size_from_risk, ExitArbitrator
+
+# TODO: These values should be configurable
+RISK_PER_TRADE_PERCENTAGE = 1.0  # 1% of NAV
+PIP_VALUE_IN_ACCOUNT_CURRENCY = 10.0  # Example for USD-based account
+
+# Example usage within the trading loop (replace with actual SL)
+# This is a placeholder for where you'd calculate SL
+stop_loss_pips_example = 50.0 
+
+calculated_units = calculate_position_size_from_risk(
+    _account_nav,
+    RISK_PER_TRADE_PERCENTAGE,
+    stop_loss_pips_example,
+    PIP_VALUE_IN_ACCOUNT_CURRENCY
+)
+
+print(f"[SHADOW_RISK] Calculated Units: {calculated_units}")
+print(f"[SHADOW_RISK] Fixed Lots: {_config_bot.LOTS}")
+# --- END Shadow Telemetry ---
+
 
 
 def _get_bot_trades_for_instrument(instrument: str) -> List[Dict[str, Any]]:
@@ -6645,18 +6705,31 @@ def _maintain_group_positions(
                         )
 
         # ============================================================
-        # EARLY-EXIT (runner-initiated close): 5 GATES MODEL
+        # EARLY-EXIT (runner-initiated close): ExitArbitrator
         #
-        # PHILOSOPHY: NEVER exit on noise. Trust the broker SL/TP.
-        # A runner close fires ONLY when ALL of the following open:
-        #   Gate 0. Trade is old enough (MIN_HOLD_MIN elapsed)
-        #   Gate 1. STRENGTH reversed (score sign flipped + abs≥threshold,
-        #             OR rank dropped ≥N places vs peers in same group)
-        #   Gate 2. MA aligned AGAINST the current side on ≥K TFs
-        #           (and H4 MUST confirm, if enabled)
-        #   Gate 3. MACD histogram opposite on ≥N TFs
-        #   Gate 4. P/L rule: either profit, OR loss-exit explicitly
-        #           allowed via EARLY_EXIT_ALLOW_AT_LOSS
+        # The ExitArbitrator encapsulates all early-exit logic, including
+        # the 5 Gates Model, weak-strength exit, and trend reversal exit.
+        # It returns a reason string if an exit is warranted, or None otherwise.
+        # ============================================================
+        exit_reason = exit_arbitrator.arbitrate(
+            trade=trade,
+            open_trades=bot_trades,
+            strength_scores=global_scores,
+            global_scores=global_scores
+        )
+
+        if exit_reason:
+            print(f"  [EARLY-EXIT] {instrument} {side}: Closing trade due to {exit_reason}")
+            if not dry_run:
+                try:
+                    close_trade_result = _trading_core.close_trade(trade_id)
+                    print(f"    -> Trade {trade_id} closed successfully: {close_trade_result}")
+                except Exception as e:
+                    print(f"    -> ERROR closing trade {trade_id}: {e}")
+            else:
+                print(f"    -> DRY-RUN: Would have closed trade {trade_id}")
+            continue  # Move to the next trade
+
         #
         # OVERRIDE TRADES: by default gate-0 threshold = 10080 min (7 days)
         #   AND runner close is disabled entirely. Overrides live/die
@@ -7219,7 +7292,21 @@ def _maintain_group_positions(
 # -------------------------------------------
 # Main cycle
 # -------------------------------------------
+from utils.risk_control_v1_2 import ExitArbitrator
+
+_early_exit_cfg = {
+    "MIN_HOLD_MIN": 180,
+    "ALLOW_AT_LOSS": False,
+    "STRENGTH_REV_ABS": 0.3,
+    "MA_REQ_NORMAL": 2,
+    "TF_MA": ["D", "H4", "H1", "M30"],
+    "TF_MACD": ["D", "H4", "H1"],
+    "MACD_AGREE_TF": 2,
+}
+
+
 def run_cycle(dry_run: bool = None):
+    exit_arbitrator = ExitArbitrator(_trading_core, {}, _early_exit_cfg)
     _cycle_start = time.time()
     if dry_run is None:
         dry_run = _args.dry_run

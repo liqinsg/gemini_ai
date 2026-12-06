@@ -263,7 +263,7 @@ def _fetch_summary(account_id, token, env_name):
         print(f"\n   📊 {account_id}")
         print(f"      Currency    : {resp.get('currency', '?')}")
         print(f"      Balance     : {resp.get('balance', '?')}")
-        print(f"      NAV         : {resp.get('nav', '?')}")
+        print(f"      NAV         : {resp.get('NAV', '?')}")
         print(f"      UnrealizedPL: {resp.get('unrealizedPL', '?')}")
         print(f"      MarginUsed  : {resp.get('marginUsed', '?')}")
         print(f"      MarginAvail : {resp.get('marginAvailable', '?')}")

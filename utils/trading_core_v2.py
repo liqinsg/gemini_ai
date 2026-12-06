@@ -110,6 +110,12 @@ class TradingCore:
         )
         return self._extract_trade_from_trade_details_response(resp) or {}
 
+    def get_account_summary(self) -> dict:
+        accounts_module = importlib.import_module("oandapyV20.endpoints.accounts")
+        req = accounts_module.AccountSummary(accountID=self.oanda_account_id)
+        self.oanda_client.request(req)
+        return req.response.get("account", {})
+
     def get_pending_orders(self) -> list[dict]:
         orders_module = importlib.import_module("oandapyV20.endpoints.orders")
         # oandapyV20 exposes the pending-orders endpoint as ``OrdersPending``
