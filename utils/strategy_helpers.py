@@ -235,6 +235,70 @@ def format_strength_ranking(scores: Dict[str, float]) -> str:
     )
     return "\n".join(lines)
 
+def generate_dynamic_whitelist(
+    top_n: int = 2, bottom_n: int = 2, trend_confirm: bool = True
+) -> frozenset:
+    """
+    Scans the market to find the strongest and weakest currencies and generates
+    a whitelist of recommended pairs to trade.
+
+    Args:
+        top_n: Number of strongest currencies to select.
+        bottom_n: Number of weakest currencies to select.
+        trend_confirm: If True, only selects currencies with clear trends (score > 0 for strong, < 0 for weak).
+
+    Returns:
+        A frozenset of currency pairs, e.g., {'EUR_JPY', 'AUD_CAD'}.
+    """
+    scores = build_strength_matrix()
+    
+    # Ensure scores are valid
+    if not scores:
+        return frozenset()
+
+    ranked_scores = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+
+    strong_currencies = []
+    weak_currencies = []
+
+    if trend_confirm:
+        strong_currencies = [c for c, s in ranked_scores if s > 0][:top_n]
+        weak_currencies = [c for c, s in reversed(ranked_scores) if s < 0][:bottom_n]
+    else:
+        strong_currencies = [c for c, s in ranked_scores[:top_n]]
+        weak_currencies = [c for c, s in ranked_scores[-bottom_n:]]
+
+    if not strong_currencies or not weak_currencies:
+        return frozenset()
+
+    dynamic_whitelist = set()
+    for strong_ccy in strong_currencies:
+        for weak_ccy in weak_currencies:
+            # Ensure we don't create a pair of the same currency
+            if strong_ccy == weak_ccy:
+                continue
+            
+            # The order of pairs in STRENGTH_PAIRS might not be consistent,
+            # so we check for both EUR_USD and USD_EUR.
+            # A robust system would have a canonical representation.
+            pair1 = f"{strong_ccy}_{weak_ccy}"
+            pair2 = f"{weak_ccy}_{strong_ccy}"
+            
+            # For now, we assume the standard pair list is available to check against.
+            # This logic can be improved to handle any combination.
+            if pair1 in STRENGTH_PAIRS:
+                dynamic_whitelist.add(pair1)
+            elif pair2 in STRENGTH_PAIRS:
+                # If we find the inverted pair, we should trade it in the correct direction.
+                # The calling logic handles BUY/SELL, so we just add the canonical pair name.
+                dynamic_whitelist.add(pair2)
+            else:
+                # This pair is not in our tradable universe, so we skip it.
+                # In the future, we could expand STRENGTH_PAIRS.
+                pass
+
+    return frozenset(dynamic_whitelist)
+
 
 def get_ma5_position(instrument: str, granularity: str) -> Optional[str]:
     candles = get_candles(instrument, granularity, count=10)

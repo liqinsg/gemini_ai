@@ -99,7 +99,8 @@ def active_event(now, calendar):
     return None
 
 def pre_entry_gate(instrument, direction, units, closes, positions, nav, day_start_nav,
-                   peak_nav, calendar, group_pnl=None, now=None, dry_run=None):
+                   peak_nav, calendar, group_pnl=None, now=None, dry_run=None,
+                   dynamic_whitelist=None):
     """positions: instrument -> signed units. units: positive size of the new order.
     Pure reductions must be sent to the broker as reduce-only."""
     dry_run = DRY_RUN if dry_run is None else dry_run
@@ -115,8 +116,9 @@ def pre_entry_gate(instrument, direction, units, closes, positions, nav, day_sta
         held = positions.get(instrument, 0)
         reducing = held * side < 0 and units <= abs(held)
         if not reducing:
-            if instrument not in STANDARD_28:
-                reasons.append(f"{instrument} not in the 28-pair whitelist")
+            active_whitelist = dynamic_whitelist if dynamic_whitelist is not None else STANDARD_28
+            if instrument not in active_whitelist:
+                reasons.append(f"{instrument} not in the active whitelist")
             else:
                 if _CHECK_EXPOSURE:
                     reasons += group_violations(instrument, side, positions)

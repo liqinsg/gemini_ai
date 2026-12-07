@@ -36,7 +36,7 @@ from risk_engine_v22 import (
     ReconcileStatus,
     TradeState,
 )
-from utils.risk_control_v1_2 import ExitArbitrator
+from utils.risk_control_v1_2 import ExitArbitrator, pre_entry_gate
 from utils.trading_core import get_candles as _get_oanda_candles_raw
 from utils.trading_core_v2 import TradingCore
 from config_oanda import is_market_open as _oanda_is_market_open
@@ -50,6 +50,7 @@ from utils.strategy_helpers import (
     check_ma5_alignment,
     check_ma5_cross,
     check_macd_histogram,
+    generate_dynamic_whitelist,
     CURRENCIES as _SCORING_CURRENCIES,
 )
 
@@ -375,7 +376,7 @@ risk_engine_config = {
         "MIN_GROUP_SIZE": 2,
     }
 }
-exit_arbitrator = ExitArbitrator(_trading_core, risk_engine_config)
+exit_arbitrator = ExitArbitrator(_trading_core, risk_engine_config, early_exit_config)
 
 # --- Shadow Telemetry for Risk-Based Position Sizing ---
 from utils.risk_control_v1_2 import calculate_position_size_from_risk, ExitArbitrator
@@ -396,7 +397,7 @@ calculated_units = calculate_position_size_from_risk(
 )
 
 print(f"[SHADOW_RISK] Calculated Units: {calculated_units}")
-print(f"[SHADOW_RISK] Fixed Lots: {_config_bot.LOTS}")
+print(f"[SHADOW_RISK] Fixed Lots: {_config_bot.DEMO_LOT_SIZE}")
 # --- END Shadow Telemetry ---
 
 
@@ -545,20 +546,20 @@ def _shadow_record_decision(
 ) -> None:
     """记录一次放行到下单前的完整入场决策链（log-only，永不抛异常）。"""
     if _RISK_GATE_SHADOW_ENABLED and _risk_gate_shadow:
-    try:
-        _shadow_entry.record_entry_decision(
-            cycle_id=_SHADOW_CYCLE_ID,
-            seq=_SHADOW_SEQ,
-            pair=pair,
-            action=action,
-            entry=entry,
-            stop_loss=stop_loss,
-            take_profit=take_profit,
-            account_id=_account_id,
-            **kwargs,
-        )
-    except Exception:
-        pass
+        try:
+            _shadow_entry.record_entry_decision(
+                cycle_id=_SHADOW_CYCLE_ID,
+                seq=_SHADOW_SEQ,
+                pair=pair,
+                action=action,
+                entry=entry,
+                stop_loss=stop_loss,
+                take_profit=take_profit,
+                account_id=_account_id,
+                **kwargs,
+            )
+        except Exception:
+            pass
 
 
 def _shadow_record_block(

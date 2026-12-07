@@ -64,6 +64,7 @@ from utils.strategy_helpers import (
     get_live_prices,
     confirmed_breakout,
     NewsFilter,
+    generate_dynamic_whitelist,
     # get_candles,
     # _atr_from_candles,
     # get_dominance_normalizer,
@@ -676,7 +677,29 @@ class BaseCurrencyTrendStrategy(Strategy):
     # Core signal generation (override-aware)
     # -------------------------------------------------------
     def generate_signals(self, scores: dict) -> list[dict]:
-        group_ranks = self.group_strength_rank(scores)
+        # --- Dynamic Whitelist Generation ---
+        dynamic_whitelist = generate_dynamic_whitelist(top_n=3, bottom_n=3, trend_confirm=True)
+
+        # --- Intersect with the group's static trade pairs ---
+        effective_trade_pairs = {p for p in self.trade_pairs if p in dynamic_whitelist}
+
+        print(f"[SCANNER] For group {self.quote_ccy}, dynamic whitelist: {sorted(list(dynamic_whitelist))}")
+        print(f"[SCANNER] Effective pairs for signal generation: {sorted(list(effective_trade_pairs))}")
+
+        if not effective_trade_pairs:
+            print(f"    → Skip group {self.quote_ccy}: No pairs survived the dynamic whitelist filter.")
+            return []
+
+        # Filter group_ranks based on the effective pairs
+        group_ranks = {
+            p: s for p, s in self.group_strength_rank(scores).items() 
+            if p in effective_trade_pairs
+        }
+
+        if not group_ranks:
+            # This can happen if scores are missing for whitelisted pairs
+            print(f"    → Skip group {self.quote_ccy}: No rank scores for any effective pairs.")
+            return []
 
         if self.DOMINANCE_RATIO_ENABLED:
             filtered = self._apply_dominance_ratio_filter(group_ranks)
