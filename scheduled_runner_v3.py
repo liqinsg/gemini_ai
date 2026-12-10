@@ -91,14 +91,14 @@ from utils import weak_strength_exit as _weak_exit
 # ---- Stage C 入场影子日志（log-only，独立影子存储）-----------------------
 # 仅追加日志 + 写独立影子状态文件；不改下单逻辑、不碰生产 risk_state.json。
 try:
-    from utils import risk_gate_shadow as _risk_gate_shadow
-    _RISK_GATE_SHADOW_ENABLED = _parse_bool_env(
-        os.environ.get("RISK_GATE_SHADOW_ENABLED", "false")
-    )
+    from utils import shadow_entry_log as _shadow_entry
 except Exception as _shadow_import_err:  # noqa: BLE001
-    _risk_gate_shadow = None
-    _RISK_GATE_SHADOW_ENABLED = False
+    _shadow_entry = None
     print(f"[SHADOW] import failed (non-fatal): {_shadow_import_err}")
+
+# Left defined for compatibility; the risk-gate shadow is called inline at the order sites.
+_risk_gate_shadow = None
+_RISK_GATE_SHADOW_ENABLED = False
 
 # ---- P1: 28 对横截面强弱观察层（默认开；只提供强弱分与排序乘子，不直接下单）----
 try:
@@ -357,7 +357,7 @@ risk_engine_config = {
 
 early_exit_config = _config_bot.EARLY_EXIT_CONFIG
 
-exit_arbitrator = ExitArbitrator(_trading_core, risk_engine_config, early_exit_config)
+exit_arbitrator = None  # ExitArbitrator disabled
 
 # --- NAV & Risk Management ---
 _account_summary = _trading_core.get_account_summary()
@@ -376,7 +376,7 @@ risk_engine_config = {
         "MIN_GROUP_SIZE": 2,
     }
 }
-exit_arbitrator = ExitArbitrator(_trading_core, risk_engine_config, early_exit_config)
+exit_arbitrator = None  # ExitArbitrator disabled
 
 # --- Shadow Telemetry for Risk-Based Position Sizing ---
 from utils.risk_control_v1_2 import calculate_position_size_from_risk, ExitArbitrator
@@ -545,7 +545,7 @@ def _shadow_record_decision(
     pair, action, entry, stop_loss, take_profit, **kwargs
 ) -> None:
     """记录一次放行到下单前的完整入场决策链（log-only，永不抛异常）。"""
-    if _RISK_GATE_SHADOW_ENABLED and _risk_gate_shadow:
+    if _shadow_entry is not None:
         try:
             _shadow_entry.record_entry_decision(
                 cycle_id=_SHADOW_CYCLE_ID,
@@ -6712,12 +6712,7 @@ def _maintain_group_positions(
         # the 5 Gates Model, weak-strength exit, and trend reversal exit.
         # It returns a reason string if an exit is warranted, or None otherwise.
         # ============================================================
-        exit_reason = exit_arbitrator.arbitrate(
-            trade=trade,
-            open_trades=bot_trades,
-            strength_scores=global_scores,
-            global_scores=global_scores
-        )
+        exit_reason = None  # ExitArbitrator disabled; original 5-gate logic below is active
 
         if exit_reason:
             print(f"  [EARLY-EXIT] {instrument} {side}: Closing trade due to {exit_reason}")
@@ -7307,7 +7302,7 @@ _early_exit_cfg = {
 
 
 def run_cycle(dry_run: bool = None):
-    exit_arbitrator = ExitArbitrator(_trading_core, {}, _early_exit_cfg)
+    exit_arbitrator = None  # ExitArbitrator disabled
     _cycle_start = time.time()
     if dry_run is None:
         dry_run = _args.dry_run
@@ -8082,7 +8077,7 @@ def run_cycle(dry_run: bool = None):
         _weakest_score = float(_global_scores[_weakest_ccy])
     # ---- Stage C 影子日志：周期级汇总（持仓/止损 + 同周期多笔累计）----------
     # 复用本周期已抓取的 broker 快照（不新增任何 broker 调用）。
-    if _RISK_GATE_SHADOW_ENABLED and _risk_gate_shadow:
+    if _shadow_entry is not None:
         try:
             _shadow_entry.record_cycle(
                 cycle_id=_SHADOW_CYCLE_ID,

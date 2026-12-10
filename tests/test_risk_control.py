@@ -60,3 +60,19 @@ def test_reduce_allowed_when_halted_but_not_flip():
 def test_dry_run_never_blocks():
     r = gate("USD_CNH", dry_run=True)
     assert r["allowed"] and r["multiplier"] == 1.0 and not r["would_allow"]
+
+import pytest
+import utils.risk_control_v1_2 as _rc
+
+@pytest.fixture(autouse=True)
+def _all_checks_on(monkeypatch):
+    for name in ("_CHECK_DRAWDOWN", "_CHECK_EXPOSURE", "_CHECK_CORRELATION", "_CHECK_EVENTS"):
+        monkeypatch.setattr(_rc, name, True)
+
+import pytest
+import utils.risk_control_v1_2 as _rc
+
+@pytest.fixture(autouse=True)
+def _all_checks_on(monkeypatch):
+    for name in ("_CHECK_DRAWDOWN", "_CHECK_EXPOSURE", "_CHECK_CORRELATION", "_CHECK_EVENTS"):
+        monkeypatch.setattr(_rc, name, True)
