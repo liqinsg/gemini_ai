@@ -64,7 +64,7 @@ def log_entry(source, account_id, pair, action, units, fetch_trades, fetch_candl
         held = {k: v for k, v in positions.items() if v != 0}
         closes = _closes(sorted(set(held.keys()) | {pair}), fetch_candles)
         result = pre_entry_gate(pair, direction, units, closes, held, nav, day_start, peak,
-                                calendar=[], dry_run=True)
+                                calendar=[], dry_run=True, new_trade=True)
         _append({"time": datetime.now(timezone.utc).isoformat(), "source": source,
                  "account": account_id, "pair": pair, "action": action, "units": units,
                  "positions": held, "nav": nav, "day_start_nav": day_start, "peak_nav": peak,
