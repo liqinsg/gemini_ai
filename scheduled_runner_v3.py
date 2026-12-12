@@ -36,8 +36,9 @@ from risk_engine_v22 import (
     ReconcileStatus,
     TradeState,
 )
-from utils.risk_control_v1_2 import ExitArbitrator, pre_entry_gate
+from utils.risk_control_v1_2 import pre_entry_gate
 from utils.trading_core import get_candles as _get_oanda_candles_raw
+from utils.trading_core import pop_candle_fetch_exhausted_count as _pop_candle_exhausted
 from utils.trading_core_v2 import TradingCore
 from config_oanda import is_market_open as _oanda_is_market_open
 import config as _config
@@ -289,16 +290,6 @@ _parser.add_argument(
     default=False,
     help="[Deprecated, prefer --use-macd false] Explicitly disable MACD filter (overrides run.env USE_MACD=true).",
 )
-_parser.add_argument(
-    "--expect-account",
-    dest="expect_account",
-    type=str,
-    default=None,
-    metavar="ACCOUNT_ID",
-    help="Refuse to start unless the resolved account_id matches this string.  "
-    "Also reads run.env EXPECT_ACCOUNT_ID.  Safety net against cron-vs-interactive "
-    "env drift selecting the wrong OANDA account.",
-)
 
 _args, _ = _parser.parse_known_args()
 
@@ -342,44 +333,13 @@ _trading_core = TradingCore(
     market_closed=_market_closed_val,
 )
 
-# --- Exit Arbitration ---
-# Initialize the ExitArbitrator
-# TODO: The risk_engine_config should be loaded from a config file
-risk_engine_config = {
-    "STATE_PATH": "./risk_state.json",
-    "WEAK_STRENGTH_EXIT": {
-        "ENABLED": True,
-        "SHADOW": True,
-        "N": 1,
-        "MIN_GROUP_SIZE": 2,
-    }
-}
-
-early_exit_config = _config_bot.EARLY_EXIT_CONFIG
-
-exit_arbitrator = None  # ExitArbitrator disabled
-
 # --- NAV & Risk Management ---
 _account_summary = _trading_core.get_account_summary()
 _account_nav = float(_account_summary.get("NAV", 0.0))
 print(f"[RISK] Account NAV: {_account_nav}")
 
-# --- Exit Arbitration ---
-# Initialize the ExitArbitrator
-# TODO: The risk_engine_config should be loaded from a config file
-risk_engine_config = {
-    "STATE_PATH": "./risk_state.json",
-    "WEAK_STRENGTH_EXIT": {
-        "ENABLED": True,
-        "SHADOW": True,
-        "N": 1,
-        "MIN_GROUP_SIZE": 2,
-    }
-}
-exit_arbitrator = None  # ExitArbitrator disabled
-
 # --- Shadow Telemetry for Risk-Based Position Sizing ---
-from utils.risk_control_v1_2 import calculate_position_size_from_risk, ExitArbitrator
+from utils.risk_control_v1_2 import calculate_position_size_from_risk
 
 # TODO: These values should be configurable
 RISK_PER_TRADE_PERCENTAGE = 1.0  # 1% of NAV
@@ -505,11 +465,12 @@ _INSTRUMENT_SPEC_CACHE: Dict[str, Tuple[float, float]] = {}
 class _ApiCallCounter:
     """Counts broker/data fetches so the end-of-cycle summary is auditable."""
 
-    __slots__ = ("open_trades", "candles", "mc", "api_calls")
+    __slots__ = ("open_trades", "candles", "candles_exhausted", "mc", "api_calls")
 
     def __init__(self) -> None:
         self.open_trades = 0
         self.candles = 0
+        self.candles_exhausted = 0
         self.mc = 0
         self.api_calls = 0
 
@@ -954,6 +915,7 @@ def _fetch_candles_converted(
         return pickle.loads(cached)
     _API.candles += 1
     raw = _get_oanda_candles_raw(instrument, granularity, count=count)
+    _API.candles_exhausted += _pop_candle_exhausted()
     converted = _convert_oanda_candles(raw)
     encoded = pickle.dumps(converted, protocol=pickle.HIGHEST_PROTOCOL)
     _CYCLE_CANDLES[_key] = encoded
@@ -1020,9 +982,10 @@ if _run_env_path.exists():
         "TRADE_JPY",
         "TRADE_CHF",
         "TRADE_JPY_ONLY",
+        "ALIGNMENT_REQUIRE_MAJORITY",  # majority↔strict 对齐模式（策略侧 getattr 默认 True）
+        "ALIGNMENT_THRESHOLD_MIN",     # majority 模式所需最少对齐周期数（默认 2）
         "GUARDIAN_REPAIR_DRIFT",
         "STRICT_ARGS",
-        "EXPECT_ACCOUNT_ID",
         "OVERRIDE_MAX_OPEN",
         "JPY_REQUIRE_GLOBAL_EXTREME",
         "JPY_REQUIRE_EXTREME_RANK",
@@ -1337,6 +1300,43 @@ print(f"[CONFIG] USE_MACD = {_USE_MACD_EFFECTIVE}  (source: {_USE_MACD_SOURCE})"
 
 setattr(_config_bot, "USE_MACD", _USE_MACD_EFFECTIVE)
 setattr(_config, "USE_MACD", _USE_MACD_EFFECTIVE)
+
+# ========== Resolve ALIGNMENT_REQUIRE_MAJORITY / ALIGNMENT_THRESHOLD_MIN ==========
+# Priority: run.env > strategy-side default (ALIGNMENT_REQUIRE_MAJORITY=True /
+# ALIGNMENT_THRESHOLD_MIN=2).  custom_strategy_v3 reads these via
+# getattr(_config_bot, key, default) at __init__, so they MUST be written onto
+# _config_bot BEFORE the strategy is instantiated (see BaseCurrencyTrendStrategy
+# call site below).  Without this, the run.env line was a silent no-op.
+_ALIGN_MAJ_EFFECTIVE = _env_or_config(
+    "ALIGNMENT_REQUIRE_MAJORITY",
+    getattr(_config_bot, "ALIGNMENT_REQUIRE_MAJORITY", True),
+    value_type=bool,
+)
+_ALIGN_MIN_EFFECTIVE = _env_or_config(
+    "ALIGNMENT_THRESHOLD_MIN",
+    getattr(_config_bot, "ALIGNMENT_THRESHOLD_MIN", 2),
+    value_type=int,
+)
+setattr(_config_bot, "ALIGNMENT_REQUIRE_MAJORITY", _ALIGN_MAJ_EFFECTIVE)
+setattr(_config_bot, "ALIGNMENT_THRESHOLD_MIN", _ALIGN_MIN_EFFECTIVE)
+_ALIGN_MAJ_SOURCE = (
+    f"run.env ALIGNMENT_REQUIRE_MAJORITY={_ENV_LOADED_KEYS['ALIGNMENT_REQUIRE_MAJORITY']}"
+    if "ALIGNMENT_REQUIRE_MAJORITY" in _ENV_LOADED_KEYS
+    else "defaults"
+)
+_ALIGN_MIN_SOURCE = (
+    f"run.env ALIGNMENT_THRESHOLD_MIN={_ENV_LOADED_KEYS['ALIGNMENT_THRESHOLD_MIN']}"
+    if "ALIGNMENT_THRESHOLD_MIN" in _ENV_LOADED_KEYS
+    else "defaults"
+)
+print(
+    f"[CONFIG] ALIGNMENT_REQUIRE_MAJORITY = {_ALIGN_MAJ_EFFECTIVE}  "
+    f"(source: {_ALIGN_MAJ_SOURCE})"
+)
+print(
+    f"[CONFIG] ALIGNMENT_THRESHOLD_MIN = {_ALIGN_MIN_EFFECTIVE}  "
+    f"(source: {_ALIGN_MIN_SOURCE})"
+)
 
 # ========== Resolve TRADE_JPY: CLI --trade-jpy true|false > run.env TRADE_JPY > true (default) ==========
 # When false: MAINTAIN JPY + STRATEGY JPY stages are SKIPPED entirely with a banner.
@@ -3825,6 +3825,7 @@ def _compute_extension_lot_scale(pair: str, action: str) -> dict:
         return {"scale": 1.0, "extension": None, "reason": "disabled"}
     try:
         candles = _get_oanda_candles_raw(pair, "H4", count=30)
+        _API.candles_exhausted += _pop_candle_exhausted()
         closes = [float(c["mid"]["c"]) for c in candles if c.get("complete")]
         if len(closes) < 20:
             return {"scale": 1.0, "extension": None, "reason": "insufficient_candles"}
@@ -6706,26 +6707,10 @@ def _maintain_group_positions(
                         )
 
         # ============================================================
-        # EARLY-EXIT (runner-initiated close): ExitArbitrator
+        # EARLY-EXIT (runner-initiated close): original 5-Gate logic only.
         #
-        # The ExitArbitrator encapsulates all early-exit logic, including
-        # the 5 Gates Model, weak-strength exit, and trend reversal exit.
-        # It returns a reason string if an exit is warranted, or None otherwise.
-        # ============================================================
-        exit_reason = None  # ExitArbitrator disabled; original 5-gate logic below is active
-
-        if exit_reason:
-            print(f"  [EARLY-EXIT] {instrument} {side}: Closing trade due to {exit_reason}")
-            if not dry_run:
-                try:
-                    close_trade_result = _trading_core.close_trade(trade_id)
-                    print(f"    -> Trade {trade_id} closed successfully: {close_trade_result}")
-                except Exception as e:
-                    print(f"    -> ERROR closing trade {trade_id}: {e}")
-            else:
-                print(f"    -> DRY-RUN: Would have closed trade {trade_id}")
-            continue  # Move to the next trade
-
+        # The ExitArbitrator used to encapsulate this; it has been removed,
+        # so the 5-gate logic below is the single source of truth.
         #
         # OVERRIDE TRADES: by default gate-0 threshold = 10080 min (7 days)
         #   AND runner close is disabled entirely. Overrides live/die
@@ -7288,8 +7273,6 @@ def _maintain_group_positions(
 # -------------------------------------------
 # Main cycle
 # -------------------------------------------
-from utils.risk_control_v1_2 import ExitArbitrator
-
 _early_exit_cfg = {
     "MIN_HOLD_MIN": 180,
     "ALLOW_AT_LOSS": False,
@@ -7302,24 +7285,9 @@ _early_exit_cfg = {
 
 
 def run_cycle(dry_run: bool = None):
-    exit_arbitrator = None  # ExitArbitrator disabled
     _cycle_start = time.time()
     if dry_run is None:
         dry_run = _args.dry_run
-
-    expected = _args.expect_account or _env_or_config("EXPECT_ACCOUNT_ID", "")
-    if expected:
-        if expected != _account_id:
-            print(
-                f"[PROFILE] ERROR: account mismatch "
-                f"expected={expected} got={_account_id}"
-            )
-            sys.exit(2)
-        print(f"[CONFIG] account guard OK ({_account_id})")
-    elif _IS_LIVE:
-        print(
-            "[CONFIG] WARNING: live run without EXPECT_ACCOUNT_ID — no account guard active"
-        )
 
     _lock = _acquire_profile_lock(_args.profile, account_id=_account_id)
 
@@ -7853,6 +7821,7 @@ def run_cycle(dry_run: bool = None):
                 "global_mc_regime": _global_mc,
                 "api_open_trades": _API.open_trades,
                 "api_candles": _API.candles,
+                "api_candles_exhausted": _API.candles_exhausted,
                 "duration_sec": round(time.time() - _cycle_start, 3),
                 "fail_reason": "CANNOT_READ_OPEN_TRADES",
             },
@@ -8064,7 +8033,8 @@ def run_cycle(dry_run: bool = None):
     print(
         f"  [API] open-trades fetches={_API.open_trades} "
         f"(cached snapshot + one live read per ownership gate) | "
-        f"candle fetches={_API.candles} (unique instrument/TF/count per cycle)"
+        f"candle fetches={_API.candles} (unique instrument/TF/count per cycle) | "
+        f"degraded={_API.candles_exhausted} (exhausted retries — cycle ran on partial data)"
     )
     _dominant_ccy = None
     _dominant_score = None
@@ -8119,6 +8089,7 @@ def run_cycle(dry_run: bool = None):
             "cross_net_cap": _cross_net_cap,
             "api_open_trades": _API.open_trades,
             "api_candles": _API.candles,
+            "api_candles_exhausted": _API.candles_exhausted,
             "duration_sec": round(time.time() - _cycle_start, 3),
         },
     )

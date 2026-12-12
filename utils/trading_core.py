@@ -5,6 +5,7 @@ Core trading utilities: OANDA client, order execution, price formatting, Gemini 
 
 from datetime import datetime
 import json
+import random
 import time
 import importlib
 from oandapyV20 import API
@@ -399,6 +400,19 @@ def run_trading_cycle():
         print(f"[CYCLE ERROR] {e}")
 
 
+# Candle-fetch retry telemetry.  Incremented when all retries are exhausted
+# (upstream OANDA 5xx); callers pop it to report cycles that ran on partial data.
+_candle_fetch_exhausted = 0
+
+
+def pop_candle_fetch_exhausted_count() -> int:
+    """Return and reset the count of candle fetches that exhausted all retries."""
+    global _candle_fetch_exhausted
+    n = _candle_fetch_exhausted
+    _candle_fetch_exhausted = 0
+    return n
+
+
 def get_candles(
     instrument: str,
     granularity: str = "D",
@@ -407,6 +421,7 @@ def get_candles(
     end: datetime | None = None,
 ) -> list:
     """Fetch historical candles from OANDA API, matches unified format"""
+    global _candle_fetch_exhausted
     params = {"granularity": granularity, "count": count}
     if start:
         params["from"] = start.isoformat()
@@ -427,9 +442,12 @@ def get_candles(
                 short = msg
             print(f"[OANDA] Error fetching candles for {instrument} {granularity} (attempt {attempt}/{max_attempts}): {short}")
             if attempt < max_attempts:
-                backoff = 1 * (2 ** (attempt - 1))
+                # Exponential backoff WITH jitter, so retried cycles don't
+                # stampede the upstream after a transient 5xx.
+                backoff = 1.0 * (2 ** (attempt - 1)) + random.uniform(0.0, 0.5)
                 time.sleep(backoff)
                 continue
+            _candle_fetch_exhausted += 1
             return []
 
 

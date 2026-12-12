@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import importlib
+import re
+from datetime import datetime, timezone
 from typing import Any
 
 
@@ -62,6 +64,40 @@ class TradingCore:
         self.oanda_account_id = oanda_account_id
         self.dry_run = dry_run
         self.market_closed = market_closed
+
+    @staticmethod
+    def get_utc_now() -> datetime:
+        """Current time as a timezone-aware UTC datetime."""
+        return datetime.now(timezone.utc)
+
+    @staticmethod
+    def parse_time(value: Any) -> datetime | None:
+        """Parse an OANDA RFC3339 timestamp (e.g. "2026-09-21T21:18:05.464991501Z").
+
+        Accepts a string or an object exposing ``openTime``; returns a
+        timezone-aware UTC datetime, or None if it cannot be parsed.
+        """
+        if value is None:
+            return None
+        s = value if isinstance(value, str) else getattr(value, "openTime", None)
+        if not isinstance(s, str) or not s:
+            return None
+        try:
+            return datetime.fromisoformat(s.replace("Z", "+00:00"))
+        except Exception:
+            match = re.match(
+                r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$",
+                s,
+            )
+            if not match:
+                return None
+            base = match.group(1)
+            frac = (match.group(2) or "")[:6].ljust(6, "0")
+            tz = match.group(3).replace("Z", "+00:00")
+            try:
+                return datetime.fromisoformat(f"{base}.{frac}{tz}")
+            except Exception:
+                return None
 
     @staticmethod
     def format_price_for_instrument(price: Any, instrument: str) -> str:
