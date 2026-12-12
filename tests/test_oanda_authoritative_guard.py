@@ -65,8 +65,10 @@ def pending_order(tag="JPY-STRENGTH_GBP_JPY_BUY_20260914", order_id="O-1"):
 
 def test_tag_normalisation_matches_legacy_and_versioned_tags():
     assert normalize_strategy_tag("jpy_strength") == "JPY-STRENGTH"
+    assert normalize_strategy_tag("GEMINIAIBOT_V3::JPY-STRENGTH_GBP_JPY_BUY") == "JPY-STRENGTH-GBP-JPY-BUY"
     assert is_strategy_record({"tag": "jpy_strength"})
     assert is_strategy_record({"tag": "JPY-STRENGTH_GBP_JPY_BUY_20260914"})
+    assert is_strategy_record({"tag": "GEMINIAIBOT_V3::JPY-STRENGTH_GBP_JPY_BUY_20260914"})
     assert is_strategy_record({"clientExtensions": {"tag": "JPY-STRENGTH"}})
     assert not is_strategy_record({"tag": "SOME-OTHER-BOT"})
     assert not is_strategy_record({})
@@ -103,6 +105,24 @@ def test_short_strategy_trade_blocks_a_new_short():
 def test_foreign_strategy_positions_do_not_block_our_entry():
     """A manual/other-bot position on the pair must not silence this strategy."""
     client = FakeOanda({"trades": [open_trade(tag="MANUAL-TRADE")]}, {"orders": []})
+    allowed, _ = check_pair_level_strategy_position(client, "acct-1", "GBP_JPY", "BUY")
+    assert allowed is True
+
+
+def test_root_wrapped_strategy_trade_blocks_entry():
+    trade = open_trade(tag="GEMINIAIBOT_V3::JPY-STRENGTH_GBP_JPY_BUY_20260914")
+    client = FakeOanda({"trades": [trade]}, {"orders": []})
+    allowed, reason = check_pair_level_strategy_position(client, "acct-1", "GBP_JPY", "BUY")
+    assert allowed is False
+    assert "same-direction duplicate" in reason
+
+
+def test_trade_or_pending_order_for_other_instrument_does_not_block():
+    trade = open_trade(tag="JPY-STRENGTH_USD_JPY_BUY_20260914")
+    trade["instrument"] = "USD_JPY"
+    pending = pending_order(tag="GEMINIAIBOT_V3::JPY-STRENGTH_USD_JPY_BUY_20260914")
+    pending["instrument"] = "USD_JPY"
+    client = FakeOanda({"trades": [trade]}, {"orders": [pending]})
     allowed, _ = check_pair_level_strategy_position(client, "acct-1", "GBP_JPY", "BUY")
     assert allowed is True
 

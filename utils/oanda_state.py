@@ -117,13 +117,17 @@ PENDING_ORDER_STATE = "PENDING"
 
 def normalize_strategy_tag(tag: Any) -> str:
     """Normalise a strategy tag for tolerant comparison (case/dash/underscore)."""
-    return str(tag or "").strip().upper().replace("_", "-")
+    text = str(tag or "").strip().upper()
+    root_prefix = BOT_OWNED_TAG_ROOT + _BOT_TAG_SEP
+    if text.startswith(root_prefix):
+        text = text[len(root_prefix):]
+    return text.replace("_", "-")
 
 
 def strategy_tag_of(record: Mapping[str, Any]) -> str:
     """Read the strategy tag from an OANDA trade/order payload."""
     extensions = record.get("clientExtensions") or {}
-    return str(record.get("tag") or extensions.get("tag") or "")
+    return str(extensions.get("tag") or record.get("tag") or "")
 
 
 def is_strategy_record(record: Mapping[str, Any], strategy_tag: str = STRATEGY_TAG_PREFIX) -> bool:
@@ -187,6 +191,9 @@ def check_pair_level_strategy_position(
         return False, f"open-trade query failed (fail closed): {exc}"
 
     for trade in open_trades:
+        trade_instrument = str(trade.get("instrument") or "")
+        if trade_instrument and trade_instrument.upper() != str(instrument).upper():
+            continue
         if not is_strategy_record(trade, strategy_tag):
             continue
         current_side = "BUY" if _units_of(trade) > 0 else "SELL"
@@ -203,6 +210,9 @@ def check_pair_level_strategy_position(
         return False, f"pending-order query failed (fail closed): {exc}"
 
     for order in pending_orders:
+        order_instrument = str(order.get("instrument") or "")
+        if order_instrument and order_instrument.upper() != str(instrument).upper():
+            continue
         if is_strategy_record(order, strategy_tag):
             return False, f"strategy order already in flight (order_id={order.get('id')})"
 
