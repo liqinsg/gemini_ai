@@ -52,7 +52,7 @@ def _oracle(global_mc, base, gap, strong_pos, neutral_pos, consol_pos):
     if global_mc != "CONSOLIDATION":
         if gap >= 1.8 or global_mc == "STRONG_MOMENTUM":
             boost = True
-    cap = max(base, 3) if boost else base
+    cap = max(base, 4) if boost else base
 
     # Part D — STRONG_GAP synthetic label
     if global_mc == "NEUTRAL" and gap >= 1.8:
@@ -193,7 +193,7 @@ def test_a_topup_gets_this_cycle_caps_not_stale_globals():
     assert events == ["mc_regime", "signals", "topup"]
     assert topup.call_count == 1
     _, kwargs = topup.call_args
-    assert kwargs["cross_net_cap"] == max(base, 3)
+    assert kwargs["cross_net_cap"] == max(base, 4)
     assert kwargs["max_open_positions"] == runner.MC_STRONG_MOMENTUM_MAX_POSITIONS
     assert kwargs["cap_guard_mode"] == "off"
     assert kwargs["fresh_signals_by_pair"]["USD_JPY"]["stop_loss"] == 149.0

@@ -187,12 +187,16 @@ def test_no_valid_signal_case_unaffected(monkeypatch, temp_signal_log):
 
 def test_resonance_gate_blocks_trade_when_only_one_pair_passes_cutoff(monkeypatch, temp_signal_log):
     """
-    Multi-currency resonance gate: when fewer than MIN_STRENGTH_PASSING_PAIRS
-    pairs clear the strength cutoff, the cycle must HOLD — even though a single
-    pair (USD_JPY) would otherwise be a perfectly valid trade.
+    Multi-currency resonance gate (mechanism): when fewer than
+    MIN_STRENGTH_PASSING_PAIRS pairs clear the strength cutoff, the cycle must
+    HOLD — even though a single pair (USD_JPY) would otherwise be a perfectly
+    valid trade.
+
+    Note: the shipped default was lowered 2 → 1 on 2026-12-17 (see config.py),
+    so the gate is pinned to 2 here explicitly to exercise the mechanism.
     """
     strategy, _scores = _base_mocks(monkeypatch)
-    assert strategy.MIN_STRENGTH_PASSING_PAIRS >= 2
+    strategy.MIN_STRENGTH_PASSING_PAIRS = 2
 
     # Only USD_JPY (0.20) clears the cutoff (0.08); every other pair is 0.0.
     single_pair_scores = {"USD": 0.20, "JPY": 0.0, "EUR": 0.0, "GBP": 0.0, "AUD": 0.0}

@@ -4,7 +4,7 @@ Run with: `python -m pytest tests/test_range_detector.py -v`
 """
 import pytest
 from unittest.mock import patch
-from utils.range_detector import is_sideways
+from utils.range_detector import is_sideways, efficiency_ratio, is_choppy_trend
 
 
 class TestRangeDetector:
@@ -58,3 +58,76 @@ class TestRangeDetector:
             print(f"DEBUG: {reason} | {metrics}")
             assert sideways is True
             assert "MA20" in reason or "stuck" in reason.lower()
+
+
+def _candles(closes):
+    """Build minimal candle dicts (mid.c) from a close series."""
+    return [{"mid": {"h": c + 0.1, "l": c - 0.1, "c": c}} for c in closes]
+
+
+class TestEfficiencyRatio:
+    def test_clean_trend_er_is_one(self):
+        """Monotone move: net == path → ER == 1.0."""
+        candles = _candles([100.0, 101.0, 102.0, 103.0, 104.0])
+        with patch("utils.range_detector.get_candles", return_value=candles), patch(
+            "utils.range_detector._atr_from_candles", return_value=1.0
+        ):
+            er, m = efficiency_ratio("EUR_USD", lookback_bars=4)
+            assert er == pytest.approx(1.0, abs=1e-6)
+            assert m["direction"] == "UP"
+            assert m["d"] == pytest.approx(4.0, abs=1e-6)
+
+    def test_choppy_move_er_is_low(self):
+        """Zig-zag with a net drift → low ER, non-trivial D."""
+        candles = _candles([100.0, 108.0, 103.0, 111.0, 106.0])
+        with patch("utils.range_detector.get_candles", return_value=candles), patch(
+            "utils.range_detector._atr_from_candles", return_value=3.0
+        ):
+            er, m = efficiency_ratio("EUR_USD", lookback_bars=4)
+            assert er is not None and er < 0.35
+            assert m["direction"] == "UP"
+            assert m["d"] == pytest.approx(2.0, abs=1e-6)
+
+    def test_insufficient_data_returns_none(self):
+        candles = _candles([100.0, 101.0])
+        with patch("utils.range_detector.get_candles", return_value=candles):
+            er, _ = efficiency_ratio("EUR_USD", lookback_bars=20)
+            assert er is None
+
+
+class TestIsChoppyTrend:
+    """is_choppy_trend = (ER < er_max) AND (D >= d_min)."""
+
+    def test_hits_when_moved_but_inefficient(self):
+        with patch(
+            "utils.range_detector.efficiency_ratio",
+            return_value=(0.10, {"d": 2.0, "direction": "UP"}),
+        ):
+            choppy, reason, _ = is_choppy_trend("EUR_USD")
+            assert choppy is True
+            assert "ChoppyTrend" in reason
+
+    def test_rejects_consolidation_small_d(self):
+        """Low ER but price barely moved (D < d_min) → not a choppy trend."""
+        with patch(
+            "utils.range_detector.efficiency_ratio",
+            return_value=(0.10, {"d": 0.3, "direction": "FLAT"}),
+        ):
+            choppy, _, _ = is_choppy_trend("EUR_USD")
+            assert choppy is False
+
+    def test_rejects_clean_trend_high_er(self):
+        with patch(
+            "utils.range_detector.efficiency_ratio",
+            return_value=(0.80, {"d": 3.0, "direction": "UP"}),
+        ):
+            choppy, _, _ = is_choppy_trend("EUR_USD")
+            assert choppy is False
+
+    def test_insufficient_data_is_not_choppy(self):
+        with patch(
+            "utils.range_detector.efficiency_ratio",
+            return_value=(None, {"error": "boom"}),
+        ):
+            choppy, _, _ = is_choppy_trend("EUR_USD")
+            assert choppy is False

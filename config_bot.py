@@ -142,6 +142,11 @@ STRENGTH_PAIRS = [
     "NZD_USD",
 ]
 
+# ── 统一 28 对 universe（2026-12-17；默认关闭 = 零行为变化） ──
+# 开启后 runner_v3 用 mc_data.yml 的 28 对扩展 STRENGTH_PAIRS，并按报价货币
+# 自动补齐缺失分组（AUD/GBP/CAD/NZD …）。见 utils/unified_universe.py。
+UNIFIED_28_ENABLED = False
+
 # ── Early Exit ──
 EARLY_EXIT_MIN_HOLD_MINUTES = 180
 EARLY_EXIT_OVERRIDE_MIN_HOLD_MINUTES = 10080

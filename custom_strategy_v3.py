@@ -167,6 +167,10 @@ class BaseCurrencyTrendStrategy(Strategy):
         # what "top or bottom" means (otherwise Layer 1 PASS → Layer 2 SKIP
         # with a confusing rank denominator).  Empty/falsy → full matrix.
         jpy_gate_exclude_currencies: frozenset | set | list | tuple | None = None,
+        # 统一 28 对 universe（UNIFIED_28_ENABLED）：True 时 generate_signals 跳过
+        # 「top-N 强 × bottom-N 弱」全局动态白名单，直接让本组全部 trade_pairs 参与打分
+        # （组间择优交给 runner 的 _pick_global_basket）。默认 False = 零行为变化。
+        unified_universe: bool = False,
     ):
         self.quote_ccy = quote_ccy.upper()
         self.pip = PIP_SIZE_BY_QUOTE.get(self.quote_ccy, 0.0001)
@@ -183,6 +187,8 @@ class BaseCurrencyTrendStrategy(Strategy):
                 p for p in STRENGTH_PAIRS if p.endswith(f"_{self.quote_ccy}")
             ]
         self.trade_pairs = trade_pairs
+        # UNIFIED_28: True → 跳过全局动态白名单（见 generate_signals）
+        self.UNIFIED_UNIVERSE = bool(unified_universe)
 
         # --- Dominance ratio filter ---
         # Source order: explicit ctor arg → config_bot_v3 (v4 generic) → config.py → hardcoded default
@@ -284,6 +290,74 @@ class BaseCurrencyTrendStrategy(Strategy):
         self.FLOOR_ATR_MULT = getattr(_config_bot, "FLOOR_ATR_MULT", 1.0)
         self.TP_MODE = getattr(_config_bot, "TP_MODE", "weekly_level")
         self.W_ENFORCE_MIN_RR = getattr(_config_bot, "W_ENFORCE_MIN_RR", True)
+
+        # --- Weekly-breakout branch (2026-12-17; 默认关闭 = 零行为变化) ---
+        # 价格击穿 13 周区间时切换到「突破/动量」SL/TP（见 _compute_weekly_breakout_sltp）。
+        self.W_BREAKOUT_ENABLED = getattr(
+            _config_bot,
+            "W_BREAKOUT_ENABLED",
+            getattr(_config, "W_BREAKOUT_ENABLED", False),
+        )
+        self.W_BREAKOUT_SL_ATR_MULT = getattr(
+            _config_bot,
+            "W_BREAKOUT_SL_ATR_MULT",
+            getattr(_config, "W_BREAKOUT_SL_ATR_MULT", 2.2),
+        )
+        self.W_BREAKOUT_TP_RANGE_MULT = getattr(
+            _config_bot,
+            "W_BREAKOUT_TP_RANGE_MULT",
+            getattr(_config, "W_BREAKOUT_TP_RANGE_MULT", 1.0),
+        )
+        self.W_BREAKOUT_TP_MIN_R = getattr(
+            _config_bot,
+            "W_BREAKOUT_TP_MIN_R",
+            getattr(_config, "W_BREAKOUT_TP_MIN_R", 6.0),
+        )
+        self.W_BREAKOUT_SL_SOURCE = getattr(
+            _config_bot,
+            "W_BREAKOUT_SL_SOURCE",
+            getattr(_config, "W_BREAKOUT_SL_SOURCE", "period"),
+        )
+        self.W_BREAKOUT_TP_MODE = getattr(
+            _config_bot,
+            "W_BREAKOUT_TP_MODE",
+            getattr(_config, "W_BREAKOUT_TP_MODE", "weekly_extension"),
+        )
+        self.W_BREAKOUT_TP_ATR_R = getattr(
+            _config_bot,
+            "W_BREAKOUT_TP_ATR_R",
+            getattr(_config, "W_BREAKOUT_TP_ATR_R", 6.0),
+        )
+
+        # --- Entry MA-direction relax (2026-12-17; 默认关闭 = 零行为变化) ---
+        # 见 config.py 注释：强趋势下 MA 回抽 → 与强度方向不同向 → 系统性空仓。
+        # 开启后下调 MA 投票门槛，并允许「MA 无共识 + 强度足够」时按强度方向入场。
+        self.ENTRY_RELAX_MA_DIRECTION = getattr(
+            _config_bot,
+            "ENTRY_RELAX_MA_DIRECTION",
+            getattr(_config, "ENTRY_RELAX_MA_DIRECTION", False),
+        )
+        self.ENTRY_RELAX_MA_REQUIRE_ALIGNED = getattr(
+            _config_bot,
+            "ENTRY_RELAX_MA_REQUIRE_ALIGNED",
+            getattr(_config, "ENTRY_RELAX_MA_REQUIRE_ALIGNED", 1.0),
+        )
+        self.ENTRY_RELAX_MIN_STRENGTH = getattr(
+            _config_bot,
+            "ENTRY_RELAX_MIN_STRENGTH",
+            getattr(_config, "ENTRY_RELAX_MIN_STRENGTH", 0.04),
+        )
+        # Q1 追加（2026-12-17）：MA 明确反向时按强度覆盖（仅强动量 + 强度足够）。
+        self.ENTRY_RELAX_MA_OVERRIDE_CONFLICT = getattr(
+            _config_bot,
+            "ENTRY_RELAX_MA_OVERRIDE_CONFLICT",
+            getattr(_config, "ENTRY_RELAX_MA_OVERRIDE_CONFLICT", False),
+        )
+        self.ENTRY_RELAX_MA_CONFLICT_MIN_STRENGTH = getattr(
+            _config_bot,
+            "ENTRY_RELAX_MA_CONFLICT_MIN_STRENGTH",
+            getattr(_config, "ENTRY_RELAX_MA_CONFLICT_MIN_STRENGTH", 1.5),
+        )
 
         self.MIN_VALID_PAIRS = (
             min_valid_pairs_to_trade
@@ -433,6 +507,44 @@ class BaseCurrencyTrendStrategy(Strategy):
                 )
         return False
 
+    def _relax_ma_direction(
+        self, direction, strength_score
+    ) -> tuple[str | None, bool]:
+        """Q1 (2026-12-17): 放宽 MA 方向判据，返回 ``(direction, relaxed)``。
+
+        两种放宽（互相独立，均默认关闭）::
+
+          1) MA「无共识」(direction is None) + ``ENTRY_RELAX_MA_DIRECTION`` 开启
+             + ``|strength| ≥ ENTRY_RELAX_MIN_STRENGTH`` → 按强度方向入场。
+          2) MA「明确反向」(direction 与强度相反) + 开关
+             ``ENTRY_RELAX_MA_OVERRIDE_CONFLICT`` 开启
+             + ``regime == STRONG_MOMENTUM``
+             + ``|strength| ≥ ENTRY_RELAX_MA_CONFLICT_MIN_STRENGTH``
+             → 按强度方向覆盖 MA。
+             （强趋势中快周期反抽令 MA 投反向票，是「顺势信号被否决」的根因。）
+        """
+        if direction is None:
+            # 情形 1：MA 无共识。
+            if not getattr(self, "ENTRY_RELAX_MA_DIRECTION", False):
+                return None, False
+            if abs(strength_score) < getattr(self, "ENTRY_RELAX_MIN_STRENGTH", 0.04):
+                return None, False
+            return ("BUY" if strength_score > 0 else "SELL"), True
+
+        # 情形 2：MA 明确给方向。仅在与强度相反、且强动量 + 强度足够时覆盖。
+        if not getattr(self, "ENTRY_RELAX_MA_OVERRIDE_CONFLICT", False):
+            return direction, False
+        strength_direction = "BUY" if strength_score > 0 else "SELL"
+        if strength_direction == direction:
+            return direction, False
+        if getattr(self, "mc_regime", None) != "STRONG_MOMENTUM":
+            return direction, False
+        if abs(strength_score) < getattr(
+            self, "ENTRY_RELAX_MA_CONFLICT_MIN_STRENGTH", 1.5
+        ):
+            return direction, False
+        return strength_direction, True
+
     def _compute_weekly_structure_sltp(
         self,
         *,
@@ -503,6 +615,108 @@ class BaseCurrencyTrendStrategy(Strategy):
             "buffer": buffer,
             "sl_reference": sl_reference,
             "target_type": target_type,
+        }
+
+    def _compute_weekly_breakout_sltp(
+        self,
+        *,
+        direction: str,
+        entry: float,
+        w_low: float,
+        w_high: float,
+        atr: float | None,
+        w_atr: float | None = None,
+    ) -> dict | None:
+        """纯函数：价格已击穿周线区间时的「突破/动量」SL/TP（2026-12-17）。
+
+        与 ``_compute_weekly_structure_sltp`` 的区别：价格已越过 13 周区间，
+        身后的旧周线结构不再是有效目标，故不再用「顺势下一周线结构」定 TP。
+
+        SL 基准由 W_BREAKOUT_SL_SOURCE 选择：
+            "period"(默认) = W_BREAKOUT_SL_ATR_MULT × 周期ATR
+            "weekly"       = ATR_SL_MULTIPLIER_NORMAL × 周ATR（≥ FLOOR_ATR_MULT × 周ATR）
+        TP 模式由 W_BREAKOUT_TP_MODE 选择：
+            "weekly_extension"(默认) = 破位方向延伸 W_BREAKOUT_TP_RANGE_MULT × 周区间高度，
+                                       并以 W_BREAKOUT_TP_MIN_R × risk 为下限
+            "atr_multiple"           = entry ± risk × W_BREAKOUT_TP_ATR_R
+
+        本分支豁免 TP_WRONG_SIDE / W_ENFORCE_MIN_RR / MACRO_PROTECTION；
+        调用方（区间 vs 突破分流）保证其余进场过滤仍然生效。
+        """
+        _dir = str(direction).upper()
+        if _dir not in ("BUY", "SELL"):
+            return None
+        _decimals = 5 if self.pip < 0.001 else 3
+
+        # --- 风险距离（SL）---
+        _sl_source = str(getattr(self, "W_BREAKOUT_SL_SOURCE", "period")).lower()
+        if _sl_source == "weekly":
+            if w_atr is None or float(w_atr) <= 0:
+                return None
+            risk = max(
+                float(w_atr) * self.ATR_SL_MULTIPLIER_NORMAL,
+                float(w_atr) * self.FLOOR_ATR_MULT,
+            )
+            sl_reference = f"W-ATR x{self.ATR_SL_MULTIPLIER_NORMAL:.1f}"
+        else:
+            if atr is None or float(atr) <= 0:
+                return None
+            risk = self.W_BREAKOUT_SL_ATR_MULT * float(atr)
+            sl_reference = f"Breakout {self.W_BREAKOUT_SL_ATR_MULT:.1f}xATR"
+        if risk <= 0:
+            return None
+
+        # --- 目标（TP）---
+        _tp_mode = str(
+            getattr(self, "W_BREAKOUT_TP_MODE", "weekly_extension")
+        ).lower()
+        _range_height = abs(float(w_high) - float(w_low))
+        if _tp_mode == "atr_multiple":
+            target_type = f"ATR extension ({self.W_BREAKOUT_TP_ATR_R:.1f}R)"
+        else:
+            target_type = (
+                f"Weekly-extension x{self.W_BREAKOUT_TP_RANGE_MULT:.1f} "
+                f"(min {self.W_BREAKOUT_TP_MIN_R:.1f}R)"
+            )
+
+        if _dir == "BUY":
+            sl = round(entry - risk, _decimals)
+            if _tp_mode == "atr_multiple":
+                tp = round(entry + risk * self.W_BREAKOUT_TP_ATR_R, _decimals)
+            else:
+                _struct_tp = (
+                    float(w_high) + _range_height * self.W_BREAKOUT_TP_RANGE_MULT
+                )
+                _min_tp = entry + risk * self.W_BREAKOUT_TP_MIN_R
+                tp = round(max(_struct_tp, _min_tp), _decimals)
+            anchor = float(w_high)
+        else:
+            sl = round(entry + risk, _decimals)
+            if _tp_mode == "atr_multiple":
+                tp = round(entry - risk * self.W_BREAKOUT_TP_ATR_R, _decimals)
+            else:
+                _struct_tp = (
+                    float(w_low) - _range_height * self.W_BREAKOUT_TP_RANGE_MULT
+                )
+                _min_tp = entry - risk * self.W_BREAKOUT_TP_MIN_R
+                tp = round(min(_struct_tp, _min_tp), _decimals)
+            anchor = float(w_low)
+
+        sl_distance = abs(entry - sl)
+        if sl_distance <= 0:
+            return None
+        rr = abs(tp - entry) / sl_distance
+        return {
+            "entry": entry,
+            "sl": sl,
+            "tp": tp,
+            "sl_distance": sl_distance,
+            "rr": rr,
+            "anchor": anchor,
+            "buffer": 0.0,
+            "sl_reference": sl_reference,
+            "target_type": target_type,
+            "breakout": True,
         }
 
     # -------------------------------------------------------
@@ -673,12 +887,23 @@ class BaseCurrencyTrendStrategy(Strategy):
 
         return result_inner
 
+    def _dynamic_whitelist(self) -> frozenset:
+        """本组可交易对白名单。
+
+        UNIFIED_28（统一 28 对）开启 → 不做全局「top-N 强 × bottom-N 弱」压缩，
+        直接返回本组全部 ``trade_pairs``（组间择优由 runner 的 _pick_global_basket
+        负责）；否则沿用旧的全局动态白名单（零行为变化）。
+        """
+        if self.UNIFIED_UNIVERSE:
+            return frozenset(self.trade_pairs)
+        return generate_dynamic_whitelist(top_n=3, bottom_n=3, trend_confirm=True)
+
     # -------------------------------------------------------
     # Core signal generation (override-aware)
     # -------------------------------------------------------
     def generate_signals(self, scores: dict) -> list[dict]:
         # --- Dynamic Whitelist Generation ---
-        dynamic_whitelist = generate_dynamic_whitelist(top_n=3, bottom_n=3, trend_confirm=True)
+        dynamic_whitelist = self._dynamic_whitelist()
 
         # --- Intersect with the group's static trade pairs ---
         effective_trade_pairs = {p for p in self.trade_pairs if p in dynamic_whitelist}
@@ -772,6 +997,7 @@ class BaseCurrencyTrendStrategy(Strategy):
             "valid_pairs_low": 0,
             "direction_consensus_low": 0,
             "macd_conflict": 0,
+            "invalid_breakout_sltp": 0,
         }
 
         for pair, info in ranked_pairs:
@@ -801,6 +1027,9 @@ class BaseCurrencyTrendStrategy(Strategy):
 
             # Part C — per-pair MA consensus threshold for CHF-STRONG:
             _local_req = 1.4 if _chf_relaxed else 1.8
+            # Q1 relax (2026-12-17): 开启后统一下调 MA 多周期投票门槛
+            if self.ENTRY_RELAX_MA_DIRECTION:
+                _local_req = float(self.ENTRY_RELAX_MA_REQUIRE_ALIGNED)
 
             # ── OVERRIDE: split TYPE-A DOMINANT (skip MACD) vs TYPE-B CONSENSUS (keep MACD)
             if is_override:
@@ -824,6 +1053,16 @@ class BaseCurrencyTrendStrategy(Strategy):
                     slope_weight=0.7,
                     tf_cross_weights={"H4": 2.0, "H1": 0.7, "M30": 1.0},
                 )
+                strength_direction = "BUY" if strength_score > 0 else "SELL"
+                direction, _relaxed = self._relax_ma_direction(
+                    direction, strength_score
+                )
+                if _relaxed:
+                    print(
+                        f"    ⚙️ RELAX OVERRIDE: MA 无共识 → 按强度方向 {direction} "
+                        f"(|strength|={abs(strength_score):.4f} ≥ "
+                        f"{self.ENTRY_RELAX_MIN_STRENGTH})"
+                    )
                 if direction is None:
                     print(
                         f"    → Skip OVERRIDE: MA Cross no consensus "
@@ -831,7 +1070,6 @@ class BaseCurrencyTrendStrategy(Strategy):
                     )
                     _skip_reasons["mixed_alignment"] += 1
                     continue
-                strength_direction = "BUY" if strength_score > 0 else "SELL"
                 if strength_direction != direction:
                     print(
                         f"    → Skip OVERRIDE: direction mismatch — MA={direction}, "
@@ -900,13 +1138,32 @@ class BaseCurrencyTrendStrategy(Strategy):
                         f"    📊 CHF STRONG_MOMENTUM — require_aligned "
                         f"lowered 1.8→{_local_req:.1f}"
                     )
+                # Strength-direction alignment
+                strength_direction = "BUY" if strength_score > 0 else "SELL"
+                _ma_direction = direction  # check_ma5_cross 原始判定（可能 None）
+                direction, _relaxed = self._relax_ma_direction(
+                    direction, strength_score
+                )
+                if _relaxed:
+                    if _ma_direction is None:
+                        print(
+                            f"    ⚙️ RELAX: MA 无共识 → 按强度方向 {direction} "
+                            f"(|strength|={abs(strength_score):.4f} ≥ "
+                            f"{self.ENTRY_RELAX_MIN_STRENGTH})"
+                        )
+                    else:
+                        print(
+                            f"    ⚙️ OVERRIDE: MA={_ma_direction} 与强度反向 → "
+                            f"按强度方向 {direction} 入场 "
+                            f"(regime={getattr(self, 'mc_regime', None)}, "
+                            f"|strength|={abs(strength_score):.4f} ≥ "
+                            f"{self.ENTRY_RELAX_MA_CONFLICT_MIN_STRENGTH})"
+                        )
                 if direction is None:
                     print(f"    → Skip: MA Cross no consensus")
                     _skip_reasons["mixed_alignment"] += 1
                     continue
 
-                # Strength-direction alignment
-                strength_direction = "BUY" if strength_score > 0 else "SELL"
                 if strength_direction != direction:
                     print(
                         f"    → Skip: direction mismatch — MA={direction}, "
@@ -997,6 +1254,7 @@ class BaseCurrencyTrendStrategy(Strategy):
                     continue
 
             _weekly_mode = False
+            _breakout_mode = False
             if ENABLE_ATR_SLTP:
                 # 2026-12-01 W-structure SL/TP — 直接替换 ATR-锚定 主体（D3）。
                 # 锚点 = 近 N 周最低/最高（结构）；ATR 仅作 buffer + min-distance
@@ -1013,58 +1271,107 @@ class BaseCurrencyTrendStrategy(Strategy):
                     )
                     continue
 
-                w_atr, _ = get_atr_with_volatility_context(
-                    pair,
-                    self.W_ATR_PERIOD,
-                    self.W_ATR_HISTORY_LOOKBACK,
-                    granularity="W",
+                _entry_ref = prices["ask"] if direction == "BUY" else prices["bid"]
+                _is_buy = str(direction).upper() == "BUY"
+                _broke_weekly = (
+                    (_entry_ref > float(w_high))
+                    if _is_buy
+                    else (_entry_ref < float(w_low))
                 )
-                if w_atr is None or w_atr <= 0:
-                    print("    → Skip: W-ATR unavailable")
-                    _skip_reasons["w_atr_unavailable"] = (
-                        _skip_reasons.get("w_atr_unavailable", 0) + 1
+                if self.W_BREAKOUT_ENABLED and _broke_weekly:
+                    # ===== 突破/动量分支（豁免 TP_WRONG_SIDE / W_ENFORCE_MIN_RR /
+                    #       MACRO_PROTECTION；其余进场过滤仍生效）=====
+                    # SL 源为 "weekly" 时才需要周 ATR（惰性取数，避免无谓请求）。
+                    _bo_w_atr = None
+                    if str(getattr(self, "W_BREAKOUT_SL_SOURCE", "period")).lower() == "weekly":
+                        _bo_w_atr, _ = get_atr_with_volatility_context(
+                            pair,
+                            self.W_ATR_PERIOD,
+                            self.W_ATR_HISTORY_LOOKBACK,
+                            granularity="W",
+                        )
+                    plan = self._compute_weekly_breakout_sltp(
+                        direction=direction,
+                        entry=_entry_ref,
+                        w_low=w_low,
+                        w_high=w_high,
+                        atr=atr,
+                        w_atr=_bo_w_atr,
                     )
-                    continue
+                    if plan is None:
+                        print("    → Skip: invalid breakout SL/TP (ATR/entry)")
+                        _skip_reasons["invalid_breakout_sltp"] = (
+                            _skip_reasons.get("invalid_breakout_sltp", 0) + 1
+                        )
+                        continue
 
-                _decimals = 5 if self.pip < 0.001 else 3
-                plan = self._compute_weekly_structure_sltp(
-                    direction=direction,
-                    entry=(prices["ask"] if direction == "BUY" else prices["bid"]),
-                    w_low=w_low,
-                    w_high=w_high,
-                    w_atr=w_atr,
-                    weekly_support=weekly_levels["support"],
-                    weekly_resistance=weekly_levels["resistance"],
-                )
-                if plan is None:
-                    print("    → Skip: invalid W-structure SL/TP (structure/R:R)")
-                    try:  # print-only diagnostic
-                        from utils.w_sltp_diag import explain as _w_explain
-                        _w_explain(self, pair, direction,
-                                   prices["ask"] if direction == "BUY" else prices["bid"],
-                                   w_low, w_high, w_atr, weekly_levels["support"], weekly_levels["resistance"])
-                    except Exception as _w_exc:
-                        print(f"    [W-DIAG] unavailable (non-fatal): {_w_exc}")
-                    _skip_reasons["invalid_w_sltp"] = (
-                        _skip_reasons.get("invalid_w_sltp", 0) + 1
+                    entry = plan["entry"]
+                    sl = plan["sl"]
+                    tp = plan["tp"]
+                    sl_reference = plan["sl_reference"]
+                    target_type = plan["target_type"]
+                    _weekly_mode = True
+                    _breakout_mode = True
+                    _decimals = 5 if self.pip < 0.001 else 3
+                    print(
+                        f"    [W-BO] {direction} broke W-RANGE | "
+                        f"risk={plan['sl_distance'] / self.pip:.1f}pips "
+                        f"R:R={plan['rr']:.2f} | TP={plan['target_type']}"
                     )
-                    continue
+                else:
+                    # ===== 区间回归分支（原版全部 W 结构校验完整保留）=====
+                    w_atr, _ = get_atr_with_volatility_context(
+                        pair,
+                        self.W_ATR_PERIOD,
+                        self.W_ATR_HISTORY_LOOKBACK,
+                        granularity="W",
+                    )
+                    if w_atr is None or w_atr <= 0:
+                        print("    → Skip: W-ATR unavailable")
+                        _skip_reasons["w_atr_unavailable"] = (
+                            _skip_reasons.get("w_atr_unavailable", 0) + 1
+                        )
+                        continue
 
-                entry = plan["entry"]
-                sl = plan["sl"]
-                tp = plan["tp"]
-                sl_reference = plan["sl_reference"]
-                target_type = plan["target_type"]
-                _weekly_mode = True
-                print(
-                    f"    [W-SL] {direction} anchor={plan['anchor']:.{_decimals}f} "
-                    f"buffer={plan['buffer']:.{_decimals}f} "
-                    f"risk={plan['sl_distance'] / self.pip:.1f}pips "
-                    f"R:R={plan['rr']:.2f}"
-                )
+                    _decimals = 5 if self.pip < 0.001 else 3
+                    plan = self._compute_weekly_structure_sltp(
+                        direction=direction,
+                        entry=_entry_ref,
+                        w_low=w_low,
+                        w_high=w_high,
+                        w_atr=w_atr,
+                        weekly_support=weekly_levels["support"],
+                        weekly_resistance=weekly_levels["resistance"],
+                    )
+                    if plan is None:
+                        print("    → Skip: invalid W-structure SL/TP (structure/R:R)")
+                        try:  # print-only diagnostic
+                            from utils.w_sltp_diag import explain as _w_explain
+                            _w_explain(self, pair, direction, _entry_ref,
+                                       w_low, w_high, w_atr, weekly_levels["support"], weekly_levels["resistance"])
+                        except Exception as _w_exc:
+                            print(f"    [W-DIAG] unavailable (non-fatal): {_w_exc}")
+                        _skip_reasons["invalid_w_sltp"] = (
+                            _skip_reasons.get("invalid_w_sltp", 0) + 1
+                        )
+                        continue
+
+                    entry = plan["entry"]
+                    sl = plan["sl"]
+                    tp = plan["tp"]
+                    sl_reference = plan["sl_reference"]
+                    target_type = plan["target_type"]
+                    _weekly_mode = True
+                    print(
+                        f"    [W-SL] {direction} anchor={plan['anchor']:.{_decimals}f} "
+                        f"buffer={plan['buffer']:.{_decimals}f} "
+                        f"risk={plan['sl_distance'] / self.pip:.1f}pips "
+                        f"R:R={plan['rr']:.2f}"
+                    )
 
                 if (
-                    ENABLE_MACRO_PROTECTION
+                    not _breakout_mode
+                    and ENABLE_MACRO_PROTECTION
                     and direction == "BUY"
                     and entry
                     > weekly_levels["resistance"]
@@ -1073,7 +1380,8 @@ class BaseCurrencyTrendStrategy(Strategy):
                     print("    → Skip: too close to weekly resistance")
                     continue
                 if (
-                    ENABLE_MACRO_PROTECTION
+                    not _breakout_mode
+                    and ENABLE_MACRO_PROTECTION
                     and direction == "SELL"
                     and entry
                     < weekly_levels["support"] + self.MACRO_PROTECTION_PIPS * self.pip
@@ -1170,6 +1478,10 @@ class BaseCurrencyTrendStrategy(Strategy):
             _rr_gate = (
                 self.W_ENFORCE_MIN_RR if _weekly_mode else self.ENABLE_MIN_RR_GATE
             )
+            if _breakout_mode:
+                # 突破/动量分支豁免 R:R 硬门：旧周线结构已失效，R:R 改由结构延伸
+                # + min-R 下限控制（见 _compute_weekly_breakout_sltp）。
+                _rr_gate = False
             if _rr_gate and rr < self.MIN_RR:
                 print(f"    → Skip: R:R {rr:.2f} below {self.MIN_RR}")
                 continue

@@ -172,6 +172,47 @@ JPY_ATR_SL_MULTIPLIER_NORMAL = 2.2
 JPY_ATR_SL_MULTIPLIER_HIGH_VOL = 2.8
 JPY_ATR_SL_MULTIPLIER_LOW_VOL = 1.8
 JPY_ATR_RR_MULTIPLE = 2.0  # TP distance = SL distance * this
+# --- Weekly-breakout branch (2026-12-17) ---
+# 仅当价格已击穿 13 周周线区间时启用「突破/动量」SL/TP 分支：
+#   SL = entry ∓ W_BREAKOUT_SL_ATR_MULT × ATR(周期)
+#   TP = 破位方向延伸 W_BREAKOUT_TP_RANGE_MULT × 周区间高度，并以
+#        W_BREAKOUT_TP_MIN_R × risk 作为下限（至少该 R 倍）。
+# 该分支豁免 TP_WRONG_SIDE / W_ENFORCE_MIN_RR / MACRO_PROTECTION；
+# 多周期对齐、MACD、DOMINANCE、强度等其余进场过滤保持生效。
+# 默认 False = 完全维持原「区间回归」行为（零行为变化，可回滚）。
+W_BREAKOUT_ENABLED = False
+# SL 基准："period" = 周期ATR × W_BREAKOUT_SL_ATR_MULT（默认）；
+#          "weekly" = 周ATR × ATR_SL_MULTIPLIER_NORMAL（Codex 方案，≥ FLOOR_ATR_MULT）
+W_BREAKOUT_SL_SOURCE = "period"
+W_BREAKOUT_SL_ATR_MULT = 2.2
+# TP 模式："weekly_extension" = 周区间延伸 + min-R 下限（默认）；
+#          "atr_multiple"    = entry ± risk × W_BREAKOUT_TP_ATR_R（Codex 方案）
+W_BREAKOUT_TP_MODE = "weekly_extension"
+W_BREAKOUT_TP_RANGE_MULT = 1.0
+W_BREAKOUT_TP_MIN_R = 6.0
+W_BREAKOUT_TP_ATR_R = 6.0
+# --- Entry MA-direction relax (2026-12-17；默认关闭 = 零行为变化) ---
+# 背景：入场要求「宏观强度方向 == 短线 MA 方向」同时成立；强趋势中 15m 快照的 MA
+# 常在回抽，二者几乎不同时同向 → 系统性空仓（实测 ~97% 周期 HOLD）。
+# 开启后（1+2 同时生效）：
+#   1) MA 多周期投票门槛 require_aligned 下调至 ENTRY_RELAX_MA_REQUIRE_ALIGNED；
+#   2) 当 MA「未明确反对」(多周期无共识, direction is None) 且强度足够强
+#      (|strength| ≥ ENTRY_RELAX_MIN_STRENGTH) 时，按强度方向入场。
+# 方向明确与强度相反时仍拦截（不放行明确反对）。默认 False = 原严格行为（可回滚）。
+ENTRY_RELAX_MA_DIRECTION = False
+ENTRY_RELAX_MA_REQUIRE_ALIGNED = 1.0
+ENTRY_RELAX_MIN_STRENGTH = 0.04
+# 3) MA「明确给方向且与强度相反」时是否允许按强度覆盖（2026-12-17）。
+# 强趋势中，快周期把每次反抽当成「上穿 MA5」→ MA 投 BUY，而强度 = SELL，
+# 于是每一个顺势信号都被 direction_mismatch 否决（EURUSD 下跌千点抓不到的根因）。
+# 仅在 regime == STRONG_MOMENTUM 且 |strength| ≥ ENTRY_RELAX_MA_CONFLICT_MIN_STRENGTH
+# 时按强度方向入场；其余情况保持以 MA 为准。默认 False = 不放行明确反对（零行为变化）。
+ENTRY_RELAX_MA_OVERRIDE_CONFLICT = False
+ENTRY_RELAX_MA_CONFLICT_MIN_STRENGTH = 1.5
+# --- Unified 28-pair universe (2026-12-17；默认关闭 = 零行为变化) ---
+# 开启后用 mc_data.yml 的 28 对扩展 STRENGTH_PAIRS 并自动补齐报价货币分组；
+# 真源见 config_bot.UNIFIED_28_ENABLED，调度器侧经 run.env 覆盖。
+UNIFIED_28_ENABLED = False
 # ==========================================
 # DATA PROVIDER SETTINGS
 # ==========================================
@@ -201,6 +242,18 @@ RANGE_DETECT_LOOKBACK_DAYS = 3
 RANGE_DETECT_MAX_RANGE_PCT = 2.0
 RANGE_DETECT_MIN_VOL_RATIO = 0.6
 SKIP_SIDEWAYS_PAIRS = False
+# --- Choppy-trend (震荡趋势) live-ER detector (2026-12-17；默认关闭 = 零行为变化) ---
+# 用户观察：「盘整」有多种——宽幅/窄幅盘整之外，还有「震荡上/下行」：价格确有
+# 方向性位移，但路径低效（来回打）。后者最危险（易两头扫 SL / 抓不住延续）。
+# 用实时 Kaufman ER（净位移/路径长度）识别：ER 低（路径低效）且 D=|net|/ATR 够大
+# （确有位移）。命中后按「比 CONSOLIDATION 更谨慎但不跳过」处理。
+CHOPPY_TREND_ENABLED = False
+CHOPPY_TREND_LOOKBACK_BARS = 20        # 算 ER 的日线回看根数
+CHOPPY_TREND_ER_MAX = 0.35             # ER < 该值 = 路径低效（对齐 ml/regime_labels.er_trend）
+CHOPPY_TREND_D_MIN = 1.0               # |net|/ATR ≥ 该值 = 确有位移（对齐 d_trend）
+CHOPPY_TREND_STRENGTH_HURDLE = 0.50    # 强度门槛（严于 CONSOLIDATION 的 0.30）
+CHOPPY_TREND_SL_WIDEN_FACTOR = 1.4     # SL 放宽系数（宽于 CONSOLIDATION 的 1.2）
+CHOPPY_TREND_DISABLE_OVERRIDE = True   # 震荡趋势下丢弃 override 信号
 # --- Weekly protection / entry gating ---
 MACRO_PROTECTION_PIPS = 10
 MIN_VALID_PAIRS_TO_TRADE = 1
@@ -209,7 +262,9 @@ MIN_VALID_PAIRS_TO_TRADE = 1
 # Set to 2 or 3 if you want stricter consensus.
 MIN_DOMINANT_PAIRS = 1
 # Multi-currency resonance gate: N pairs must pass strength cutoff
-MIN_STRENGTH_PASSING_PAIRS = 2
+# 2026-12-17：2 → 1（用户决策「门槛过高就降低一些」）。统一 28 对下各组对少，
+# 组内常只有 1 个通过强度门槛，为 2 时整组 NO TRADE → 系统性空仓。
+MIN_STRENGTH_PASSING_PAIRS = 1
 DEBUG_SLTP = True  # print raw entry/sl/tp/S-R values before the validity check; flip off once diagnosed
 # --- Allow single strong pair & only trade top pair(s) ---
 TRADE_TOP_PAIRS = 3  # Always trade only single strongest/weakest pair per cycle

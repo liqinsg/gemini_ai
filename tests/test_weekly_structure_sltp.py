@@ -34,9 +34,25 @@ def _strategy(**over):
     s.ATR_BUFFER_FRAC = 0.25
     s.MIN_SL_BUFFER_PIPS = 20    # 20 pips = 0.20
     s.FLOOR_ATR_MULT = 1.0
+    s.ATR_SL_MULTIPLIER_NORMAL = 2.2
     s.FRONT_RUN_PIPS = 15
     s.MIN_RR = 1.2
     s.W_ENFORCE_MIN_RR = True
+    # Weekly-breakout branch defaults (2026-12-17)
+    s.W_BREAKOUT_ENABLED = False
+    s.W_BREAKOUT_SL_ATR_MULT = 2.2
+    s.W_BREAKOUT_TP_RANGE_MULT = 1.0
+    s.W_BREAKOUT_TP_MIN_R = 6.0
+    s.W_BREAKOUT_SL_SOURCE = "period"
+    s.W_BREAKOUT_TP_MODE = "weekly_extension"
+    s.W_BREAKOUT_TP_ATR_R = 6.0
+    # Entry MA-direction relax (2026-12-17)
+    s.ENTRY_RELAX_MA_DIRECTION = False
+    s.ENTRY_RELAX_MA_REQUIRE_ALIGNED = 1.0
+    s.ENTRY_RELAX_MIN_STRENGTH = 0.04
+    s.ENTRY_RELAX_MA_OVERRIDE_CONFLICT = False
+    s.ENTRY_RELAX_MA_CONFLICT_MIN_STRENGTH = 1.5
+    s.mc_regime = None
     for k, v in over.items():
         setattr(s, k, v)
     return s
@@ -187,3 +203,195 @@ def test_get_weekly_extremes_empty_candles(monkeypatch):
     monkeypatch.setattr(fsr, "get_candles", lambda instrument, gran, count: [])
     out = fsr.get_weekly_extremes("USD_JPY", weeks=13)
     assert out["low"] is None and out["high"] is None and out["bars"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Weekly-breakout branch (2026-12-17) — _compute_weekly_breakout_sltp
+# ---------------------------------------------------------------------------
+
+
+def test_breakout_buy_sl_from_atr_tp_from_extension():
+    s = _strategy()
+    # entry 已在周高之上（突破）；risk = 2.2×0.5 = 1.1
+    plan = s._compute_weekly_breakout_sltp(
+        direction="BUY", entry=156.5, w_low=148.0, w_high=156.0, atr=0.5,
+    )
+    assert plan is not None
+    assert round(plan["sl"], 3) == round(156.5 - 1.1, 3)
+    # struct_tp = 156 + 8×1.0 = 164 ; min_tp = 156.5 + 1.1×6 = 163.1 → 取 164
+    assert round(plan["tp"], 3) == round(164.0, 3)
+    assert plan["sl_reference"].startswith("Breakout")
+    assert "Weekly-extension" in plan["target_type"]
+
+
+def test_breakout_buy_min_r_floor_when_range_small():
+    s = _strategy()
+    # 周区间极窄（0.1）→ 结构延伸目标反而更近，由 min-R 下限接管
+    plan = s._compute_weekly_breakout_sltp(
+        direction="BUY", entry=156.1, w_low=155.9, w_high=156.0, atr=0.5,
+    )
+    assert plan is not None
+    assert round(plan["sl_distance"], 3) == 1.1
+    # min_tp = 156.1 + 1.1×6 = 162.7 高于 struct_tp 156.1 → tp = 162.7, rr = 6.0
+    assert round(plan["tp"], 3) == round(162.7, 3)
+    assert round(plan["rr"], 2) == 6.0
+
+
+def test_breakout_sell_is_mirror_image():
+    s = _strategy()
+    # entry 已在周低之下（向下突破）
+    plan = s._compute_weekly_breakout_sltp(
+        direction="SELL", entry=147.5, w_low=148.0, w_high=156.0, atr=0.5,
+    )
+    assert plan is not None
+    assert round(plan["sl"], 3) == round(147.5 + 1.1, 3)
+    # struct_tp = 148 - 8×1.0 = 140 ; min_tp = 147.5 - 6.6 = 140.9 → 取 140
+    assert round(plan["tp"], 3) == round(140.0, 3)
+    assert "Weekly-extension" in plan["target_type"]
+
+
+def test_breakout_atr_missing_returns_none():
+    s = _strategy()
+    assert s._compute_weekly_breakout_sltp(
+        direction="BUY", entry=156.5, w_low=148.0, w_high=156.0, atr=None,
+    ) is None
+    assert s._compute_weekly_breakout_sltp(
+        direction="BUY", entry=156.5, w_low=148.0, w_high=156.0, atr=0.0,
+    ) is None
+
+
+def test_breakout_invalid_direction_returns_none():
+    s = _strategy()
+    assert s._compute_weekly_breakout_sltp(
+        direction="HOLD", entry=156.5, w_low=148.0, w_high=156.0, atr=0.5,
+    ) is None
+
+
+def test_breakout_default_off_flag():
+    # 默认关闭 → 策略 __init__ 读取的开关为 False（零行为变化）
+    import config as _cfg
+    assert getattr(_cfg, "W_BREAKOUT_ENABLED", None) is False
+
+
+def test_breakout_sl_source_weekly_uses_w_atr():
+    s = _strategy(W_BREAKOUT_SL_SOURCE="weekly")
+    # w_atr 缺失 → None；有 w_atr → risk = max(0.5×2.2, 0.5×1.0) = 1.1
+    assert s._compute_weekly_breakout_sltp(
+        direction="BUY", entry=156.5, w_low=148.0, w_high=156.0,
+        atr=0.5, w_atr=None,
+    ) is None
+    plan = s._compute_weekly_breakout_sltp(
+        direction="BUY", entry=156.5, w_low=148.0, w_high=156.0,
+        atr=0.5, w_atr=0.5,
+    )
+    assert plan is not None
+    assert round(plan["sl"], 3) == round(156.5 - 1.1, 3)
+    assert plan["sl_reference"].startswith("W-ATR")
+
+
+def test_breakout_tp_mode_atr_multiple():
+    s = _strategy(W_BREAKOUT_TP_MODE="atr_multiple")
+    plan = s._compute_weekly_breakout_sltp(
+        direction="BUY", entry=156.5, w_low=148.0, w_high=156.0, atr=0.5,
+    )
+    assert plan is not None
+    # tp = entry + risk×6 = 156.5 + 1.1×6 = 163.1
+    assert round(plan["tp"], 3) == round(163.1, 3)
+    assert "ATR extension" in plan["target_type"]
+
+
+def test_breakout_tp_mode_atr_multiple_sell():
+    s = _strategy(W_BREAKOUT_TP_MODE="atr_multiple")
+    plan = s._compute_weekly_breakout_sltp(
+        direction="SELL", entry=147.5, w_low=148.0, w_high=156.0, atr=0.5,
+    )
+    assert plan is not None
+    assert round(plan["tp"], 3) == round(147.5 - 6.6, 3)
+    assert "ATR extension" in plan["target_type"]
+
+
+# ---------------------------------------------------------------------------
+# Q1 entry relax (2026-12-17) — _relax_ma_direction
+# ---------------------------------------------------------------------------
+
+
+def test_relax_disabled_keeps_none():
+    s = _strategy(ENTRY_RELAX_MA_DIRECTION=False)
+    assert s._relax_ma_direction(None, 0.50) == (None, False)
+
+
+def test_relax_keeps_explicit_direction_untouched():
+    # MA 明确给出方向时，无论开关如何都不改动
+    s = _strategy(ENTRY_RELAX_MA_DIRECTION=True)
+    assert s._relax_ma_direction("BUY", 0.50) == ("BUY", False)
+    assert s._relax_ma_direction("SELL", -0.50) == ("SELL", False)
+
+
+def test_relax_none_uses_strength_direction_when_strong():
+    s = _strategy(ENTRY_RELAX_MA_DIRECTION=True, ENTRY_RELAX_MIN_STRENGTH=0.05)
+    assert s._relax_ma_direction(None, 0.20) == ("BUY", True)
+    assert s._relax_ma_direction(None, -0.20) == ("SELL", True)
+    # 边界：恰好等于门槛 → 通过
+    assert s._relax_ma_direction(None, 0.05) == ("BUY", True)
+
+
+def test_relax_none_blocked_when_strength_too_weak():
+    s = _strategy(ENTRY_RELAX_MA_DIRECTION=True, ENTRY_RELAX_MIN_STRENGTH=0.05)
+    assert s._relax_ma_direction(None, 0.04) == (None, False)
+    assert s._relax_ma_direction(None, -0.049) == (None, False)
+
+
+def test_relax_default_off_in_config():
+    import config as _cfg
+    assert getattr(_cfg, "ENTRY_RELAX_MA_DIRECTION", None) is False
+
+
+# ---------------------------------------------------------------------------
+# Q1 追加 (2026-12-17) — MA 明确反向时的强度覆盖 (ENTRY_RELAX_MA_OVERRIDE_CONFLICT)
+# ---------------------------------------------------------------------------
+
+
+def test_conflict_override_disabled_keeps_ma():
+    s = _strategy(
+        ENTRY_RELAX_MA_OVERRIDE_CONFLICT=False, mc_regime="STRONG_MOMENTUM"
+    )
+    assert s._relax_ma_direction("BUY", -2.0) == ("BUY", False)
+
+
+def test_conflict_override_applies_when_strong_momentum_and_strong():
+    s = _strategy(
+        ENTRY_RELAX_MA_OVERRIDE_CONFLICT=True,
+        ENTRY_RELAX_MA_CONFLICT_MIN_STRENGTH=1.5,
+        mc_regime="STRONG_MOMENTUM",
+    )
+    assert s._relax_ma_direction("BUY", -2.0) == ("SELL", True)
+    assert s._relax_ma_direction("SELL", 2.0) == ("BUY", True)
+
+
+def test_conflict_override_blocked_when_not_strong_momentum():
+    s = _strategy(ENTRY_RELAX_MA_OVERRIDE_CONFLICT=True, mc_regime="NEUTRAL")
+    assert s._relax_ma_direction("BUY", -2.0) == ("BUY", False)
+
+
+def test_conflict_override_blocked_when_strength_below_threshold():
+    s = _strategy(
+        ENTRY_RELAX_MA_OVERRIDE_CONFLICT=True,
+        ENTRY_RELAX_MA_CONFLICT_MIN_STRENGTH=1.5,
+        mc_regime="STRONG_MOMENTUM",
+    )
+    assert s._relax_ma_direction("BUY", -1.4) == ("BUY", False)
+    # 边界：恰好等于门槛 → 覆盖
+    assert s._relax_ma_direction("BUY", -1.5) == ("SELL", True)
+
+
+def test_conflict_override_agreement_untouched():
+    s = _strategy(
+        ENTRY_RELAX_MA_OVERRIDE_CONFLICT=True, mc_regime="STRONG_MOMENTUM"
+    )
+    # MA 与强度同向 → 不改动
+    assert s._relax_ma_direction("BUY", 2.0) == ("BUY", False)
+
+
+def test_min_strength_passing_pairs_lowered_to_one_in_config():
+    import config as _cfg
+    assert getattr(_cfg, "MIN_STRENGTH_PASSING_PAIRS", None) == 1

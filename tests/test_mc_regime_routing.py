@@ -149,5 +149,76 @@ class TestGlobalRegimeDelegatesToGroupVote(unittest.TestCase):
             self.assertEqual(v3._get_global_mc_regime(["USD_JPY"]), "NO_MC_DATA")
 
 
+class TestChoppyTrendGate(unittest.TestCase):
+    """震荡趋势（实时 ER）闸：命中 → 比 CONSOLIDATION 更谨慎但不整组跳过。"""
+
+    QUOTE = "USD"
+
+    def _sig(self, pair, action="BUY", score=1.0, is_override=False):
+        return {
+            "pair": pair,
+            "action": action,
+            "strength_score": score,
+            "entry": 1.0,
+            "stop_loss": 0.99,
+            "take_profit": 1.02,
+            "is_override": is_override,
+        }
+
+    def _choppy_for(self, pairs):
+        def _fake(pair):
+            if pair in pairs:
+                return (True, f"ChoppyTrend UP: ER=0.10<0.35 ({pair})", {"d": 2.0})
+            return (False, "Clean/none", {})
+
+        return _fake
+
+    def test_disabled_is_a_noop(self):
+        sigs = [self._sig("EUR_USD")]
+        with patch.object(v3, "CHOPPY_TREND_ENABLED", False):
+            out = v3._apply_choppy_trend_gate(sigs, self.QUOTE)
+        self.assertEqual(out, sigs)
+
+    def test_non_choppy_pairs_pass_through_unchanged(self):
+        sigs = [self._sig("EUR_USD")]
+        with patch.object(v3, "CHOPPY_TREND_ENABLED", True), patch.object(
+            v3, "_is_choppy_pair", side_effect=self._choppy_for(set())
+        ):
+            out = v3._apply_choppy_trend_gate(sigs, self.QUOTE)
+        self.assertEqual(out, sigs)
+
+    def test_choppy_override_is_dropped(self):
+        sigs = [self._sig("EUR_USD", is_override=True)]
+        with patch.object(v3, "CHOPPY_TREND_ENABLED", True), patch.object(
+            v3, "CHOPPY_TREND_DISABLE_OVERRIDE", True
+        ), patch.object(
+            v3, "_is_choppy_pair", side_effect=self._choppy_for({"EUR_USD"})
+        ):
+            out = v3._apply_choppy_trend_gate(sigs, self.QUOTE)
+        self.assertEqual(out, [])
+
+    def test_choppy_weak_signal_dropped_by_hurdle(self):
+        sigs = [self._sig("EUR_USD", score=0.30)]
+        with patch.object(v3, "CHOPPY_TREND_ENABLED", True), patch.object(
+            v3, "CHOPPY_TREND_STRENGTH_HURDLE", 0.50
+        ), patch.object(
+            v3, "_is_choppy_pair", side_effect=self._choppy_for({"EUR_USD"})
+        ):
+            out = v3._apply_choppy_trend_gate(sigs, self.QUOTE)
+        self.assertEqual(out, [])
+
+    def test_choppy_strong_signal_survives_and_sl_widened(self):
+        sigs = [self._sig("EUR_USD", score=1.2)]
+        with patch.object(v3, "CHOPPY_TREND_ENABLED", True), patch.object(
+            v3, "CHOPPY_TREND_STRENGTH_HURDLE", 0.50
+        ), patch.object(v3, "CHOPPY_TREND_SL_WIDEN_FACTOR", 1.4), patch.object(
+            v3, "_is_choppy_pair", side_effect=self._choppy_for({"EUR_USD"})
+        ):
+            out = v3._apply_choppy_trend_gate(sigs, self.QUOTE)
+        self.assertEqual(len(out), 1)
+        # entry 1.0 / sl 0.99 → 0.01 pip dist × 1.4 = 0.014 → sl 0.986
+        self.assertAlmostEqual(out[0]["stop_loss"], 0.986, places=5)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

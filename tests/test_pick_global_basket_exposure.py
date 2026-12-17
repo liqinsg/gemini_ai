@@ -101,6 +101,12 @@ def _make_trading_core_module():
             # the open-trade snapshot.  These unit tests hold no open trades.
             return []
 
+        def get_account_summary(self):
+            # The runner reads NAV at module scope for risk-based sizing
+            # telemetry.  Return a static snapshot so importing it has no
+            # broker side effects.
+            return {"NAV": 10000.0}
+
     mod.TradingCore = _TradingCore
     mod.close_pair_position = lambda *args, **kwargs: (True, "stub")
     sys.modules["utils.trading_core_v2"] = mod
@@ -194,6 +200,10 @@ def _load_runner(monkeypatch, max_entries="1"):
         check_ma5_alignment=lambda *a, **k: None,
         check_ma5_cross=lambda *a, **k: None,
         check_macd_histogram=lambda *a, **k: None,
+        # scheduled_runner_v3 imports this at module scope (unified 28-pair
+        # universe plumbing).  _pick_global_basket never calls it, so a no-op
+        # stand-in is enough.
+        generate_dynamic_whitelist=lambda *a, **k: frozenset(),
     )
     _make_skipped_module("utils.oanda_state", build_client_extensions=lambda *a, **k: {})
     _make_skipped_module(
@@ -334,6 +344,7 @@ def test_net_cap_still_blocks_concentration(monkeypatch):
         _group("JPY", "JPY-STRENGTH", [_signal("EUR_JPY", "BUY", 1.8)]),
     ]
 
+    monkeypatch.setattr(runner, "_cross_net_cap", 2)  # pin cap (independent of run.env)
     basket = runner._pick_global_basket(
         all_results, max_entries=1, open_net={"EUR": 2}, held=set()
     )
@@ -359,6 +370,7 @@ def test_net_cap_blocks_doubled_quote_exposure(monkeypatch):
         ]),
     ]
 
+    monkeypatch.setattr(runner, "_cross_net_cap", 2)  # pin cap (independent of run.env)
     basket = runner._pick_global_basket(
         all_results, max_entries=2, open_net={"USD": -2}, held=set()
     )
@@ -380,6 +392,7 @@ def test_net_cap_allows_quote_exposure_below_cap(monkeypatch):
         ]),
     ]
 
+    monkeypatch.setattr(runner, "_cross_net_cap", 2)  # pin cap (independent of run.env)
     basket = runner._pick_global_basket(
         all_results, max_entries=2, open_net={"USD": -1}, held=set()
     )

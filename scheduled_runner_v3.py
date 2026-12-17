@@ -1019,6 +1019,38 @@ if _run_env_path.exists():
         "EARLY_EXIT_TF_LIST_MACD",
         "EARLY_EXIT_REQUIRE_H4_CONFIRM",
     }
+    _candidates |= {
+        # 周线突破/动量分支（2026-12-17）——默认全关；仅击穿 13 周区间时生效。
+        "W_BREAKOUT_ENABLED",        # 突破分支总开关（默认 False）
+        "W_BREAKOUT_SL_ATR_MULT",    # SL = N × 周期ATR（"period" 源）
+        "W_BREAKOUT_SL_SOURCE",      # SL 源："period"(默认) / "weekly"
+        "W_BREAKOUT_TP_MODE",        # TP 模式："weekly_extension"(默认) / "atr_multiple"
+        "W_BREAKOUT_TP_RANGE_MULT",  # 周区间延伸倍数（weekly_extension）
+        "W_BREAKOUT_TP_MIN_R",       # weekly_extension 的 min-R 下限
+        "W_BREAKOUT_TP_ATR_R",       # atr_multiple 的 R 倍数
+    }
+    _candidates |= {
+        # 入场 MA 方向放宽（2026-12-17）——默认全关；见 config.py 注释。
+        "ENTRY_RELAX_MA_DIRECTION",      # 总开关（默认 False）
+        "ENTRY_RELAX_MA_REQUIRE_ALIGNED",  # 下调后的 MA 多周期投票门槛
+        "ENTRY_RELAX_MIN_STRENGTH",      # 按强度方向入场所需的最小 |strength|
+        "ENTRY_RELAX_MA_OVERRIDE_CONFLICT",       # MA 明确反向时按强度覆盖（默认 False）
+        "ENTRY_RELAX_MA_CONFLICT_MIN_STRENGTH",   # 覆盖反向 MA 所需的最小 |strength|
+    }
+    _candidates |= {
+        # 统一 28 对 universe（2026-12-17）——默认关；见 utils/unified_universe.py。
+        "UNIFIED_28_ENABLED",            # 总开关（默认 False）
+    }
+    _candidates |= {
+        # 震荡趋势（实时 ER）识别与处置（2026-12-17）——默认关；见 config.py 注释。
+        "CHOPPY_TREND_ENABLED",           # 总开关（默认 False）
+        "CHOPPY_TREND_LOOKBACK_BARS",     # 算 ER 的日线回看根数（默认 20）
+        "CHOPPY_TREND_ER_MAX",            # ER < 该值 = 路径低效（默认 0.35）
+        "CHOPPY_TREND_D_MIN",             # |net|/ATR ≥ 该值 = 确有位移（默认 1.0）
+        "CHOPPY_TREND_STRENGTH_HURDLE",   # 强度门槛（默认 0.50，严于 CONSOLIDATION）
+        "CHOPPY_TREND_SL_WIDEN_FACTOR",   # SL 放宽系数（默认 1.4）
+        "CHOPPY_TREND_DISABLE_OVERRIDE",  # 是否丢弃 override 信号（默认 True）
+    }
     # Also recognise MACD_TF_PARAMS env overrides: MACD_<TF>_<KEY>
     _macd_tf_keys = ("H4", "H1", "M30", "M15", "M5")
     _macd_param_keys = ("FAST", "SLOW", "SIGNAL")
@@ -1337,6 +1369,86 @@ print(
     f"[CONFIG] ALIGNMENT_THRESHOLD_MIN = {_ALIGN_MIN_EFFECTIVE}  "
     f"(source: {_ALIGN_MIN_SOURCE})"
 )
+
+# ========== Resolve W_BREAKOUT_* : run.env > config default ==========
+# 周线突破/动量分支开关（2026-12-17）。custom_strategy_v3 在 __init__ 通过
+# getattr(_config_bot, key, getattr(_config, key, default)) 读取，故必须在策略
+# 实例化之前写入 _config_bot（与 ALIGNMENT_* 同理）。run.env 缺省即零行为变化。
+_W_BREAKOUT_SPEC = (
+    ("W_BREAKOUT_ENABLED", False, bool),
+    ("W_BREAKOUT_SL_ATR_MULT", 2.2, float),
+    ("W_BREAKOUT_SL_SOURCE", "period", None),
+    ("W_BREAKOUT_TP_MODE", "weekly_extension", None),
+    ("W_BREAKOUT_TP_RANGE_MULT", 1.0, float),
+    ("W_BREAKOUT_TP_MIN_R", 6.0, float),
+    ("W_BREAKOUT_TP_ATR_R", 6.0, float),
+)
+for _key, _default, _vtype in _W_BREAKOUT_SPEC:
+    _eff = _env_or_config(
+        _key,
+        getattr(_config_bot, _key, getattr(_config, _key, _default)),
+        value_type=_vtype,
+    )
+    setattr(_config_bot, _key, _eff)
+    setattr(_config, _key, _eff)
+    _wb_src = (
+        f"run.env {_key}={_ENV_LOADED_KEYS[_key]}"
+        if _key in _ENV_LOADED_KEYS
+        else "defaults"
+    )
+    print(f"[CONFIG] {_key} = {_eff}  (source: {_wb_src})")
+
+# ========== Resolve ENTRY_RELAX_* : run.env > config default ==========
+# 入场 MA 方向放宽开关（2026-12-17）。策略 __init__ 通过 getattr 三级回退读取，
+# 故必须在策略实例化之前写入 _config_bot（与 W_BREAKOUT_* 同理）。
+_ENTRY_RELAX_SPEC = (
+    ("ENTRY_RELAX_MA_DIRECTION", False, bool),
+    ("ENTRY_RELAX_MA_REQUIRE_ALIGNED", 1.0, float),
+    ("ENTRY_RELAX_MIN_STRENGTH", 0.04, float),
+    ("ENTRY_RELAX_MA_OVERRIDE_CONFLICT", False, bool),
+    ("ENTRY_RELAX_MA_CONFLICT_MIN_STRENGTH", 1.5, float),
+)
+for _key, _default, _vtype in _ENTRY_RELAX_SPEC:
+    _eff = _env_or_config(
+        _key,
+        getattr(_config_bot, _key, getattr(_config, _key, _default)),
+        value_type=_vtype,
+    )
+    setattr(_config_bot, _key, _eff)
+    setattr(_config, _key, _eff)
+    _er_src = (
+        f"run.env {_key}={_ENV_LOADED_KEYS[_key]}"
+        if _key in _ENV_LOADED_KEYS
+        else "defaults"
+    )
+    print(f"[CONFIG] {_key} = {_eff}  (source: {_er_src})")
+
+# ========== Resolve CHOPPY_TREND_* : run.env > config default ==========
+# 震荡趋势（实时 ER）识别与处置（2026-12-17）。默认关闭 = 零行为变化；
+# run.env 缺省即不改变任何入场/风控行为。
+_CHOPPY_TREND_SPEC = (
+    ("CHOPPY_TREND_ENABLED", False, bool),
+    ("CHOPPY_TREND_LOOKBACK_BARS", 20, int),
+    ("CHOPPY_TREND_ER_MAX", 0.35, float),
+    ("CHOPPY_TREND_D_MIN", 1.0, float),
+    ("CHOPPY_TREND_STRENGTH_HURDLE", 0.50, float),
+    ("CHOPPY_TREND_SL_WIDEN_FACTOR", 1.4, float),
+    ("CHOPPY_TREND_DISABLE_OVERRIDE", True, bool),
+)
+for _key, _default, _vtype in _CHOPPY_TREND_SPEC:
+    _eff = _env_or_config(
+        _key,
+        getattr(_config_bot, _key, getattr(_config, _key, _default)),
+        value_type=_vtype,
+    )
+    setattr(_config_bot, _key, _eff)
+    setattr(_config, _key, _eff)
+    _ct_src = (
+        f"run.env {_key}={_ENV_LOADED_KEYS[_key]}"
+        if _key in _ENV_LOADED_KEYS
+        else "defaults"
+    )
+    print(f"[CONFIG] {_key} = {_eff}  (source: {_ct_src})")
 
 # ========== Resolve TRADE_JPY: CLI --trade-jpy true|false > run.env TRADE_JPY > true (default) ==========
 # When false: MAINTAIN JPY + STRATEGY JPY stages are SKIPPED entirely with a banner.
@@ -2721,6 +2833,24 @@ MC_STRONG_MOMENTUM_MAX_POSITIONS = getattr(
     _config_bot, "MC_MAX_POSITIONS_AGGRESSIVE", 3
 )
 
+# ── 震荡趋势（实时 ER）闸参数（2026-12-17）──
+# 由 _CHOPPY_TREND_SPEC 在 import 早期写入 _config_bot；此处读取为模块常量。
+CHOPPY_TREND_ENABLED = bool(getattr(_config_bot, "CHOPPY_TREND_ENABLED", False))
+CHOPPY_TREND_LOOKBACK_BARS = int(
+    getattr(_config_bot, "CHOPPY_TREND_LOOKBACK_BARS", 20)
+)
+CHOPPY_TREND_ER_MAX = float(getattr(_config_bot, "CHOPPY_TREND_ER_MAX", 0.35))
+CHOPPY_TREND_D_MIN = float(getattr(_config_bot, "CHOPPY_TREND_D_MIN", 1.0))
+CHOPPY_TREND_STRENGTH_HURDLE = float(
+    getattr(_config_bot, "CHOPPY_TREND_STRENGTH_HURDLE", 0.50)
+)
+CHOPPY_TREND_SL_WIDEN_FACTOR = float(
+    getattr(_config_bot, "CHOPPY_TREND_SL_WIDEN_FACTOR", 1.4)
+)
+CHOPPY_TREND_DISABLE_OVERRIDE = bool(
+    getattr(_config_bot, "CHOPPY_TREND_DISABLE_OVERRIDE", True)
+)
+
 ENABLE_MC_CONFLICT_CHECK = getattr(_config_bot, "ENABLE_MC_CONFLICT_CHECK", True)
 ENABLE_MC_CONFLICT_BLOCK = getattr(_config_bot, "ENABLE_MC_CONFLICT_BLOCK", False)
 ENABLE_MC_CONFLICT_BLOCK_MODERATE = getattr(
@@ -2741,6 +2871,8 @@ MC_HISTORY_ENFORCE_BLOCK = getattr(_config_bot, "MC_HISTORY_ENFORCE_BLOCK", Fals
 _MC_CACHE: dict = {}
 # cycle 内按 pair 缓存：{normalized_pair: {day: {p_up, p_down, ann_drift_pct}}}
 _MC_HISTORY_CACHE: dict = {}
+# cycle 内按 pair 缓存震荡趋势（实时 ER）检测结果：{PAIR: (is_choppy, reason, metrics)}
+_CHOPPY_CACHE: dict = {}
 
 # LOTS MANAGEMENT (Item 1): once-per-cycle MC probability index keyed by the
 # MC snapshot key (e.g. "USDJPY=X").  Populated in run_cycle(); read in
@@ -2793,6 +2925,7 @@ def _get_mc_item(pair: str) -> dict | None:
 def _load_mc_cache(trade_pairs: list[str]) -> None:
     global _MC_CACHE
     _MC_CACHE.clear()
+    _CHOPPY_CACHE.clear()
     for pair in trade_pairs:
         _get_mc_item(pair)
     if _MC_CACHE:
@@ -3087,12 +3220,135 @@ def _widen_sl(signals: list[dict], factor: float) -> None:
                 )
 
 
+# ── 震荡趋势（实时 ER）闸（2026-12-17）───────────────────────────────
+# 用户观察：盘整之外还有「震荡上/下行」——价格确有方向性位移但路径低效，
+# 最易两头打 SL / 抓不住延续。用日线实时 Kaufman ER 识别（ER 低 + 确有位移），
+# 命中后按严于 CONSOLIDATION 的方式谨慎处理（禁 override + 提高强度门槛 +
+# 放宽 SL），但不整体跳过。
+def _is_choppy_pair(pair: str) -> tuple[bool, str, dict]:
+    """按 pair 缓存本周期 ER 检测结果（≈一次网络取数/周期）。"""
+    key = str(pair).upper()
+    if key in _CHOPPY_CACHE:
+        return _CHOPPY_CACHE[key]
+    try:
+        from utils import range_detector as _rd
+
+        res = _rd.is_choppy_trend(
+            pair,
+            lookback_bars=CHOPPY_TREND_LOOKBACK_BARS,
+            er_max=CHOPPY_TREND_ER_MAX,
+            d_min=CHOPPY_TREND_D_MIN,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [CHOPPY] {pair} detect failed (non-fatal): {exc}")
+        res = (False, f"detect error: {exc}", {})
+    _CHOPPY_CACHE[key] = res
+    return res
+
+
+def _apply_choppy_trend_gate(signals: list[dict], quote_ccy: str) -> list[dict]:
+    """震荡趋势 → 比 CONSOLIDATION 更谨慎但不跳过。"""
+    if not CHOPPY_TREND_ENABLED or not signals:
+        return signals
+
+    filtered: list[dict] = []
+    hits: dict = {}
+    for s in signals:
+        pair = s.get("pair", "")
+        choppy, reason, _metrics = _is_choppy_pair(pair)
+        if not choppy:
+            filtered.append(s)
+            continue
+        hits[pair] = reason
+        if CHOPPY_TREND_DISABLE_OVERRIDE and s.get("is_override"):
+            print(f"    🚫 DROP OVERRIDE {s['action']} {pair} (choppy trend)")
+            continue
+        if abs(s.get("strength_score", 0)) < CHOPPY_TREND_STRENGTH_HURDLE:
+            print(
+                f"    🚫 DROP {s['action']} {pair} "
+                f"strength={abs(s.get('strength_score', 0)):.3f} < "
+                f"{CHOPPY_TREND_STRENGTH_HURDLE} (choppy hurdle)"
+            )
+            continue
+        filtered.append(s)
+
+    if hits:
+        print(
+            f"  [CHOPPY GATE] {quote_ccy} → 震荡趋势 {sorted(hits)} → "
+            f"strength hurdle ≥ {CHOPPY_TREND_STRENGTH_HURDLE}, "
+            f"override={'DISABLED' if CHOPPY_TREND_DISABLE_OVERRIDE else 'allowed'}, "
+            f"SL ×{CHOPPY_TREND_SL_WIDEN_FACTOR}"
+        )
+        for _p, _r in hits.items():
+            print(f"    · {_p}: {_r}")
+        _widen_sl(filtered, CHOPPY_TREND_SL_WIDEN_FACTOR)
+    return filtered
+
+
 # ==========================================
 # Load strategy and run per group
 # ==========================================
 
 _strategy_groups = _config_bot.STRATEGY_GROUPS
 _pip_map = _config_bot.PIP_SIZE_BY_QUOTE
+
+
+def _apply_unified_universe_28() -> bool:
+    """统一 28 对 universe：扩展 STRENGTH_PAIRS + 自动补齐报价货币分组。
+
+    仅当 ``UNIFIED_28_ENABLED`` 为真时生效。做法（最小侵入，复用既有链路）：
+      1. 把 mc_data.yml 的 28 对里、当前 STRENGTH_PAIRS 缺的对补齐（就地扩展，
+         因而 config / config_bot / strategy_helpers 三处引用同步可见）；
+      2. 为「有交易对但缺分组」的报价货币补建 group（tag_prefix={QUOTE}-STRENGTH，
+         与既有 JPY/USD/CHF 组同构），从而复用同一条 tag 归属 / 敞口 / 净帽链路。
+
+    这样《直盘/交叉盘》概念即被抹平：28 对统一由 build_strength_matrix 打分、
+    经各组生成信号后，再由 _pick_global_basket 做全局择优。
+    任何异常都被吞掉 → 保持原 12 对行为（fail-safe）。
+    """
+    try:
+        from utils import unified_universe as _uu
+
+        _universe = _uu.universe_28()
+        if not _universe:
+            print("[UNIFIED28] universe unavailable (mc_data.yml) → keep 12-pair universe")
+            return False
+        _extra, _new_groups = _uu.expand_universe(
+            _config.STRENGTH_PAIRS, _strategy_groups
+        )
+        if _extra:
+            _config.STRENGTH_PAIRS.extend(_extra)
+        for _gname, _gcfg in _new_groups.items():
+            _strategy_groups.setdefault(_gname, dict(_gcfg))
+        print(
+            f"[UNIFIED28] ENABLED | universe={len(_universe)} pairs | "
+            f"STRENGTH_PAIRS {len(_universe) - len(_extra)}→{len(_config.STRENGTH_PAIRS)} "
+            f"(+{len(_extra)})"
+        )
+        if _extra:
+            print(f"[UNIFIED28] added pairs: {sorted(_extra)}")
+        if _new_groups:
+            print(f"[UNIFIED28] added quote-ccy groups: {sorted(_new_groups)}")
+        print(f"[UNIFIED28] groups now: {sorted(_strategy_groups.keys())}")
+        return True
+    except Exception as _u28_exc:  # noqa: BLE001
+        print(
+            f"[UNIFIED28] disabled this run (non-fatal): "
+            f"{type(_u28_exc).__name__}: {_u28_exc}"
+        )
+        return False
+
+
+_UNIFIED_28_ACTIVE = (
+    bool(_env_or_config("UNIFIED_28_ENABLED", False, value_type=bool))
+    and _apply_unified_universe_28()
+)
+print(
+    f"[CONFIG] UNIFIED_28_ENABLED = "
+    f"{bool(_env_or_config('UNIFIED_28_ENABLED', False, value_type=bool))} "
+    f"(active={_UNIFIED_28_ACTIVE})"
+)
+
 # Derive "instruments" mapping for each strategy group from STRENGTH_PAIRS.
 # config_bot.STRATEGY_GROUPS only defines quote_ccy/tag_prefix — the actual
 # pair list must be resolved at module load time so Gate 1 rank-comparison
@@ -3136,17 +3392,16 @@ for _gn, _gcfg in _strategy_groups.items():
 # Base net-cap — resolved once per process start via run.env/config.
 # The actual effective cap is further adjusted in main() based on
 # GLOBAL_MAX_GAP + MC regime so extreme-momentum runs are allowed to
-# expand to 3 while consolidation periods are pinned to base (typically 2).
+# expand to 4 while consolidation periods are pinned to base.
 #
-# Dola 2026-09-29 recommendation for run.env:
-#   CROSS_MAX_NET_PER_CCY=2   # BASE; boost logic lifts to 3 / 4 under
-#                              STRONG_MOMENTUM / STRONG_GAP synthetic mc.
-#   With BASE=2 the boost-then-synthesis sequence becomes meaningful:
-#     NEUTRAL + gap<1.8 → base=2
-#     NEUTRAL + gap≥1.8 → 2→3 (boost) then +1 (STRONG_GAP) = 4
-#     STRONG_MOMENTUM   → 2→3 (boost)
-#   If you set BASE=3, all three branches collapse to 3/3/3 (i.e. the
-#   "boosted" behaviour becomes the floor, which kills differentiation).
+# 2026-12-17：boost 上限 3→4，run.env BASE 2→3（用户决策「提高上限 3→4」）。
+#   CROSS_MAX_NET_PER_CCY=3   # BASE; boost logic lifts to 4 under
+#                              STRONG_MOMENTUM / NEUTRAL+gap / STRONG_GAP synthetic mc.
+#     NEUTRAL + gap<1.8 → base=3
+#     NEUTRAL + gap≥1.8 → 3→4 (boost) then +1 (STRONG_GAP) = 5
+#     STRONG_MOMENTUM   → 3→4 (boost)
+#   If you set BASE≥4, the base meets/exceeds the boost ceiling 4
+#   (i.e. the "boosted" behaviour becomes the floor, which kills differentiation).
 _CROSS_NET_CAP_BASE = _env_or_config("CROSS_MAX_NET_PER_CCY", 2, value_type=int)
 _cross_net_cap = _CROSS_NET_CAP_BASE
 
@@ -4549,6 +4804,7 @@ def _run_single_group(group_name: str, group_cfg: dict, global_scores: dict) -> 
         jpy_gate_exclude_currencies=(
             _JPY_GATE_EXCLUDE_SET if quote_ccy == "JPY" else frozenset()
         ),
+        unified_universe=_UNIFIED_28_ACTIVE,
     )
 
     signals = strategy.generate_signals(global_scores)
@@ -4580,6 +4836,7 @@ def _run_single_group(group_name: str, group_cfg: dict, global_scores: dict) -> 
         )
 
     signals = _apply_mc_gate(signals, mc_regime, quote_ccy)
+    signals = _apply_choppy_trend_gate(signals, quote_ccy)
 
     return {
         "signals": signals,
@@ -7522,11 +7779,11 @@ def run_cycle(dry_run: bool = None):
     _global_max_gap = (
         (max(_score_values) - min(_score_values)) if len(_score_values) >= 2 else 0.0
     )
-    if _CROSS_NET_CAP_BASE > 2:
+    if _CROSS_NET_CAP_BASE > 3:
         print(
-            f"  [NETCAP BASE⚠️] run.env CROSS_MAX_NET_PER_CCY={_CROSS_NET_CAP_BASE} > 2. "
-            "All boost branches collapse to the same base; differentiation lost. "
-            "Recommended BASE=2 so STRONG_MOMENTUM/STRONG_GAP can show meaningful lift."
+            f"  [NETCAP BASE⚠️] run.env CROSS_MAX_NET_PER_CCY={_CROSS_NET_CAP_BASE} > 3. "
+            "The base already meets/exceeds the boost ceiling (4); differentiation lost. "
+            "Recommended BASE≤3 so STRONG_MOMENTUM/STRONG_GAP can show meaningful lift."
         )
     _boost_net_cap = _netcap_should_boost(_global_mc, _global_max_gap)
     if _global_mc == "NO_MC_DATA":
@@ -7534,10 +7791,12 @@ def run_cycle(dry_run: bool = None):
             "  [NETCAP] MC=NO_MC_DATA → keep base cap; "
             "no cross-net-cap boost on missing data"
         )
-    # Force floor at 3 during boost, but never go below the user-configured base
-    # (so a run.env base of 3 stays 3 regardless; a base of 2 expands only when safe)
+    # Force floor at 4 during boost, but never go below the user-configured base
+    # (so a run.env base of 4 stays 4 regardless; a base of 2/3 expands only when safe)
+    # 2026-12-17：boost 上限 3→4（用户决策「提高上限 3→4」）。强动量/强 gap 下
+    # 可对同一货币多加一档同向敞口；CONSOLIDATION 仍钉在 base。
     _cross_net_cap = (
-        max(_CROSS_NET_CAP_BASE, 3) if _boost_net_cap else _CROSS_NET_CAP_BASE
+        max(_CROSS_NET_CAP_BASE, 4) if _boost_net_cap else _CROSS_NET_CAP_BASE
     )
     if _boost_net_cap:
         print(
