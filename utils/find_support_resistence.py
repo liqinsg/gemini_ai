@@ -3,7 +3,7 @@ import importlib
 from oandapyV20 import API
 import oandapyV20.endpoints.instruments as instruments
 from utils import oanda_client
-from utils.trading_core import get_candles
+from utils.trading_core import get_candles, short_oanda_error
 from typing import Optional
 from config import (
     OANDA_ENV, OANDA_API_TOKEN, OANDA_ACCOUNT_ID,
@@ -217,7 +217,7 @@ def get_live_prices(instrument: str) -> dict | None:
             "bid": float(prices["bids"][0]["price"])
         }
     except Exception as e:
-        print(f"    Price fetch failed for {instrument}: {e}")
+        print(f"    Price fetch failed for {instrument}: {short_oanda_error(e)}")
         return None
 
 

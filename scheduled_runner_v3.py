@@ -39,6 +39,7 @@ from risk_engine_v22 import (
 from utils.risk_control_v1_2 import pre_entry_gate
 from utils.trading_core import get_candles as _get_oanda_candles_raw
 from utils.trading_core import pop_candle_fetch_exhausted_count as _pop_candle_exhausted
+from utils.trading_core import short_oanda_error as _short_oanda_error
 from utils.trading_core_v2 import TradingCore
 from config_oanda import is_market_open as _oanda_is_market_open
 import config as _config
@@ -2392,7 +2393,7 @@ def _sltp_guardian(dry_run: bool = False) -> dict:
     try:
         open_trades = _trading_core.get_all_open_trades()
     except Exception as exc:
-        print(f"  [SL/TP GUARDIAN] Fetch failed: {exc}")
+        print(f"  [SL/TP GUARDIAN] Fetch failed: {_short_oanda_error(exc)}")
         report["failed"] += 1
         return report
 
@@ -6060,7 +6061,7 @@ def _scale_out_scan_v31(dry_run: bool) -> None:
     try:
         open_trades = _trading_core.get_all_open_trades()
     except Exception as exc:
-        print(f"  [SCALE-OUT] snapshot failed (non-fatal): {exc}")
+        print(f"  [SCALE-OUT] snapshot failed (non-fatal): {_short_oanda_error(exc)}")
         return
 
     state = _scale_out.load_state()
@@ -6178,7 +6179,7 @@ def _weak_exit_scan_v31(dry_run: bool, global_scores: dict | None) -> None:
     try:
         open_trades = _all_open_trades_snapshot()
     except Exception as exc:
-        print(f"  [WEAK-EXIT] snapshot failed (non-fatal): {exc}")
+        print(f"  [WEAK-EXIT] snapshot failed (non-fatal): {_short_oanda_error(exc)}")
         return
 
     now = datetime.now(timezone.utc)
@@ -6398,7 +6399,7 @@ def _mc_min_position_topup_scan_v31(
     try:
         open_trades = _all_open_trades_snapshot()
     except Exception as exc:
-        print(f"  [MC-TOPUP] snapshot failed (non-fatal): {exc}")
+        print(f"  [MC-TOPUP] snapshot failed (non-fatal): {_short_oanda_error(exc)}")
         return
 
     # 候选聚合与运行时状态必须来自同一份快照、同一所有权口径（Stage 2b）：
@@ -6791,7 +6792,7 @@ def _maintain_group_positions(
     try:
         open_trades = _all_open_trades_snapshot()
     except Exception as exc:
-        print(f"  [MAINTAIN {group_name}] Fetch failed: {exc}")
+        print(f"  [MAINTAIN {group_name}] Fetch failed: {_short_oanda_error(exc)}")
         return
 
     # -----------------------------------------------------------------
@@ -7707,13 +7708,13 @@ def run_cycle(dry_run: bool = None):
     try:
         _weak_exit_scan_v31(dry_run, _global_scores)
     except Exception as e:
-        print(f"  [WEAK-EXIT] scan error (non-fatal): {e}")
+        print(f"  [WEAK-EXIT] scan error (non-fatal): {_short_oanda_error(e)}")
 
     # ===== LOTS MGMT (Item 2): SCALE-OUT — +1R 50% / +2R 50% =====
     try:
         _scale_out_scan_v31(dry_run)
     except Exception as e:
-        print(f"  [SCALE-OUT] scan error (non-fatal): {e}")
+        print(f"  [SCALE-OUT] scan error (non-fatal): {_short_oanda_error(e)}")
 
     # Pre-index quote-ccy → STRENGTH_PAIRS matches ONCE per cycle.  Previously
     # this scanned the full STRENGTH_PAIRS list for every enabled group and
@@ -8054,7 +8055,7 @@ def run_cycle(dry_run: bool = None):
             fresh_signals_by_pair=_fresh_signals_by_pair,
         )
     except Exception as _topup_exc:
-        print(f"  [MC-TOPUP] scan error (non-fatal): {_topup_exc}")
+        print(f"  [MC-TOPUP] scan error (non-fatal): {_short_oanda_error(_topup_exc)}")
 
     _executed_count = 0
     _rejected_count = 0

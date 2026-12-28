@@ -84,7 +84,7 @@ def get_macd_tf_params() -> Dict[str, Dict[str, int]] | None:
 # MARKET DATA HELPERS (centralized)
 # ==========================================
 # Use the centralized, robust OANDA fetcher from utils.trading_core
-from utils.trading_core import get_candles
+from utils.trading_core import get_candles, short_oanda_error
 
 
 def _atr_from_candles(candles: List[dict], period: int) -> Optional[float]:
@@ -864,7 +864,7 @@ def get_live_prices(instrument: str) -> Optional[Dict[str, float]]:
             "bid": float(prices["bids"][0]["price"]),
         }
     except Exception as e:
-        print(f"    Price fetch failed for {instrument}: {e}")
+        print(f"    Price fetch failed for {instrument}: {short_oanda_error(e)}")
         return None
 
 

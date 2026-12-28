@@ -413,6 +413,23 @@ def pop_candle_fetch_exhausted_count() -> int:
     return n
 
 
+def short_oanda_error(exc: object, *, max_len: int = 300) -> str:
+    """Condense an exception (often an OANDA HTTP error body) into one short line.
+
+    OANDA 5xx responses come back as full HTML pages (with embedded base64 fonts
+    and images). Logging them verbatim bloats the run log by ~170 KB per event,
+    so collapse HTML / oversized messages to a compact marker.
+    """
+    msg = str(exc)
+    low = msg.lower()
+    if "<!doctype html" in low or "<html" in low:
+        return "<HTML response (server error)>"
+    msg = " ".join(msg.split())  # collapse newlines / whitespace runs
+    if len(msg) > max_len:
+        msg = msg[:max_len] + "…(truncated)"
+    return msg
+
+
 def get_candles(
     instrument: str,
     granularity: str = "D",
@@ -435,11 +452,7 @@ def get_candles(
             candles = resp.get("candles", [])
             return [c for c in candles if c.get("complete")]
         except Exception as e:
-            msg = str(e)
-            if msg.strip().startswith("<!DOCTYPE html>") or "<html" in msg.lower():
-                short = "<HTML response (server error)>"
-            else:
-                short = msg
+            short = short_oanda_error(e)
             print(f"[OANDA] Error fetching candles for {instrument} {granularity} (attempt {attempt}/{max_attempts}): {short}")
             if attempt < max_attempts:
                 # Exponential backoff WITH jitter, so retried cycles don't
@@ -465,7 +478,7 @@ def get_latest_price(instrument: str) -> float | None:
         ask = float(prices[0]["asks"][0]["price"])
         return round((bid + ask) / 2, 5)
     except Exception as e:
-        print(f"[OANDA] Error fetching price: {str(e)}")
+        print(f"[OANDA] Error fetching price: {short_oanda_error(e)}")
         return None
 
 
