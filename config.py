@@ -183,13 +183,17 @@ JPY_ATR_RR_MULTIPLE = 2.0  # TP distance = SL distance * this
 W_BREAKOUT_ENABLED = True
 # SL 基准："period" = 周期ATR × W_BREAKOUT_SL_ATR_MULT（默认）；
 #          "weekly" = 周ATR × ATR_SL_MULTIPLIER_NORMAL（Codex 方案，≥ FLOOR_ATR_MULT）
-W_BREAKOUT_SL_SOURCE = "period"
+# 恢复 5ad1c75（Codex 本地版）行为：SL = 2.2 × 周ATR（w_atr），而非周期 ATR。
+W_BREAKOUT_SL_SOURCE = "weekly"
 W_BREAKOUT_SL_ATR_MULT = 2.2
 # TP 模式："weekly_extension" = 周区间延伸 + min-R 下限（默认）；
 #          "atr_multiple"    = entry ± risk × W_BREAKOUT_TP_ATR_R（Codex 方案）
-W_BREAKOUT_TP_MODE = "weekly_extension"
+# 恢复 5ad1c75 行为：TP = risk × R 倍数（旧 ATR_RR_MULTIPLE = 6.0），
+# 而非「突破方向延伸 1× 周区间高度、至少 6R」。
+W_BREAKOUT_TP_MODE = "atr_multiple"
 W_BREAKOUT_TP_RANGE_MULT = 1.0
 W_BREAKOUT_TP_MIN_R = 6.0
+# 旧版 ATR_RR_MULTIPLE = 6.0（config.py 无该键，策略取默认 6.0）；此处保持一致。
 W_BREAKOUT_TP_ATR_R = 6.0
 # --- Entry MA-direction relax (2026-12-17；默认关闭 = 零行为变化) ---
 # 背景：入场要求「宏观强度方向 == 短线 MA 方向」同时成立；强趋势中 15m 快照的 MA

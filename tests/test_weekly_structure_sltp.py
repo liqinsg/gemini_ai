@@ -268,9 +268,10 @@ def test_breakout_invalid_direction_returns_none():
 
 
 def test_breakout_default_off_flag():
-    # 默认关闭 → 策略 __init__ 读取的开关为 False（零行为变化）
+    # 6f61cbb 起 config.py 显式启用周线突破分支（runner 代码默认值仍为 False，
+    # 保持「不改代码即零行为变化」的基线；此处只校验配置层当前为启用状态）。
     import config as _cfg
-    assert getattr(_cfg, "W_BREAKOUT_ENABLED", None) is False
+    assert getattr(_cfg, "W_BREAKOUT_ENABLED", None) is True
 
 
 def test_breakout_sl_source_weekly_uses_w_atr():
