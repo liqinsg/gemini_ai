@@ -179,8 +179,8 @@ JPY_ATR_RR_MULTIPLE = 2.0  # TP distance = SL distance * this
 #        W_BREAKOUT_TP_MIN_R × risk 作为下限（至少该 R 倍）。
 # 该分支豁免 TP_WRONG_SIDE / W_ENFORCE_MIN_RR / MACRO_PROTECTION；
 # 多周期对齐、MACD、DOMINANCE、强度等其余进场过滤保持生效。
-# 默认 False = 完全维持原「区间回归」行为（零行为变化，可回滚）。
-W_BREAKOUT_ENABLED = False
+# 当前启用周线突破分支；设为 False 可回滚到原「区间回归」行为。
+W_BREAKOUT_ENABLED = True
 # SL 基准："period" = 周期ATR × W_BREAKOUT_SL_ATR_MULT（默认）；
 #          "weekly" = 周ATR × ATR_SL_MULTIPLIER_NORMAL（Codex 方案，≥ FLOOR_ATR_MULT）
 W_BREAKOUT_SL_SOURCE = "period"
