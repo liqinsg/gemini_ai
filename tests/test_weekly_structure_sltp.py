@@ -79,6 +79,27 @@ def test_buy_anchor_dominates_floor():
     assert plan["target_type"] == "Weekly Resistance"
 
 
+def test_sl_stays_fixed_when_weekly_structure_dominates_atr_guardrails():
+    s = _strategy()
+    plans = [
+        s._compute_weekly_structure_sltp(
+            direction="BUY",
+            entry=150.0,
+            w_low=148.0,
+            w_high=156.0,
+            w_atr=w_atr,
+            weekly_support=149.0,
+            weekly_resistance=155.0,
+        )
+        for w_atr in (0.30, 0.50, 0.70)
+    ]
+    assert all(plan is not None for plan in plans)
+    # With the same weekly anchor and guardrails below the structural distance,
+    # changing ATR must not drag the SL around as the old ATR-anchored mode did.
+    assert [plan["sl"] for plan in plans] == [147.8, 147.8, 147.8]
+    assert [plan["tp"] for plan in plans] == [154.85, 154.85, 154.85]
+
+
 def test_buy_floor_pins_when_price_hugs_low():
     s = _strategy()
     plan = s._compute_weekly_structure_sltp(
@@ -181,6 +202,34 @@ def test_invalid_direction_returns_none():
     assert s._compute_weekly_structure_sltp(
         direction="HOLD", entry=150.0, w_low=148.0, w_high=156.0,
         w_atr=0.50, weekly_support=149.0, weekly_resistance=155.0,
+    ) is None
+
+
+def test_invalid_or_nonpositive_weekly_atr_returns_none():
+    s = _strategy()
+    base = {
+        "direction": "BUY",
+        "entry": 150.0,
+        "w_low": 148.0,
+        "w_high": 156.0,
+        "weekly_support": 149.0,
+        "weekly_resistance": 155.0,
+    }
+    for w_atr in (None, 0, -0.1, "not-an-atr"):
+        assert s._compute_weekly_structure_sltp(**base, w_atr=w_atr) is None
+
+
+def test_structure_anchor_must_be_on_protective_side_of_entry():
+    s = _strategy()
+    # BUY entry below the N-week low means that low cannot protect a long.
+    assert s._compute_weekly_structure_sltp(
+        direction="BUY", entry=147.9, w_low=148.0, w_high=156.0,
+        w_atr=0.5, weekly_support=147.0, weekly_resistance=155.0,
+    ) is None
+    # SELL entry above the N-week high means that high cannot protect a short.
+    assert s._compute_weekly_structure_sltp(
+        direction="SELL", entry=156.1, w_low=148.0, w_high=156.0,
+        w_atr=0.5, weekly_support=149.0, weekly_resistance=157.0,
     ) is None
 
 

@@ -573,6 +573,24 @@ class BaseCurrencyTrendStrategy(Strategy):
         _dir = str(direction).upper()
         if _dir not in ("BUY", "SELL"):
             return None
+        # A structural stop only makes sense when the selected N-week extreme
+        # is on the protective side of the live entry, and ATR must be usable
+        # before it can define the buffer/floor.
+        try:
+            entry = float(entry)
+            w_low = float(w_low)
+            w_high = float(w_high)
+            w_atr = float(w_atr)
+            weekly_support = float(weekly_support)
+            weekly_resistance = float(weekly_resistance)
+        except (TypeError, ValueError):
+            return None
+        if w_atr <= 0:
+            return None
+        if (_dir == "BUY" and w_low >= entry) or (
+            _dir == "SELL" and w_high <= entry
+        ):
+            return None
         _decimals = 5 if self.pip < 0.001 else 3
         buffer = max(self.MIN_SL_BUFFER_PIPS * self.pip, self.ATR_BUFFER_FRAC * w_atr)
         anchor = float(w_low) if _dir == "BUY" else float(w_high)
