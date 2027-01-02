@@ -3,7 +3,9 @@
 
 Reads ml/data/daily/*.csv only. No broker calls, no runner imports, no q_i estimator.
 
-    python ml/state_replay.py [--shuffles 1000] [--as-of YYYY-MM-DD]
+    python ml/state_replay.py [--shuffles 1000] [--as-of YYYY-MM-DD] [--data-dir DIR]
+
+A non-default --data-dir is a data-correction rerun: same rules, separate output folder.
 
 Readings of points v0.2 leaves open, fixed BEFORE the first scored run:
   R1  ATR14 = simple mean of the last 14 true ranges (same as the live _atr_from_candles).
@@ -50,14 +52,14 @@ MIN_EXCESS = 0.10
 
 
 # ---------------------------------------------------------------- data
-def load(as_of: date) -> tuple[dict, dict]:
+def load(as_of: date, data_dir: Path) -> tuple[dict, dict]:
     """Closed bars only: drop bars dated on/after as_of and the final bar of each file.
 
     The final bar of every file has only 0.2-0.5x the median range, so it is treated
     as possibly unfinished.
     """
     data, info = {}, {}
-    for f in sorted(DATA_DIR.glob("*.csv")):
+    for f in sorted(data_dir.glob("*.csv")):
         df = pd.read_csv(f, parse_dates=["timestamp"])
         df = df.sort_values("timestamp").drop_duplicates("timestamp")
         df = df[df.timestamp.dt.date < as_of]
@@ -288,7 +290,7 @@ def parity(data: dict, tags: dict) -> dict:
 
 
 # ---------------------------------------------------------------- output
-def write_jsonl(data, tags, path: Path) -> int:
+def write_jsonl(data, tags, path: Path, source: str) -> int:
     rows = 0
     with path.open("w") as fh:
         for p, df in data.items():
@@ -303,7 +305,7 @@ def write_jsonl(data, tags, path: Path) -> int:
                     "dir": int(g["dir"][t]), "break_flag": bool(g["break"][t]),
                     "state_raw": STATES[g["raw"][t]], "state_prev": prev, "state_curr": cur,
                     "dwell_bars": dwell, "n_i": None, "q_i": None, "matrix_status": "OFF",
-                    "data_source": "ml/data/daily", "tagger_version": VERSION}) + "\n")
+                    "data_source": source, "tagger_version": VERSION}) + "\n")
                 prev = cur
                 rows += 1
     return rows
@@ -323,18 +325,26 @@ def main() -> None:
     ap.add_argument("--shuffles", type=int, default=1000)
     ap.add_argument("--seed", type=int, default=20270102)
     ap.add_argument("--as-of", default=str(date.today()))
+    ap.add_argument("--data-dir", type=Path, default=DATA_DIR)
     args = ap.parse_args()
     if args.shuffles < 500:
         ap.error("v0.2 requires at least 500 shuffles")
     as_of = date.fromisoformat(args.as_of)
 
-    data, info = load(as_of)
+    src = args.data_dir.resolve()
+    rerun = src != DATA_DIR.resolve()
+    out_dir = OUT_DIR.with_name(f"state_gate_{src.name}") if rerun else OUT_DIR
+    source = str(src.relative_to(ROOT)) if src.is_relative_to(ROOT) else str(src)
+    data, info = load(as_of, src)
+    if not data:
+        raise SystemExit(f"no CSV files in {src}")
     if len({tuple(df.timestamp) for df in data.values()}) != 1:
         raise SystemExit("pairs do not share one calendar; date-block tests need it")
     dates = next(iter(data.values())).timestamp.iloc[LOOKBACK:]
     mat, tags = tag_all(data)
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    out = ["# Gate 0 report: FX state machine " + VERSION, ""]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = ["# Gate 0 report: FX state machine " + VERSION + (" (DATA CORRECTION RERUN)" if rerun else ""),
+           "", f"Data source: `{source}`", ""]
     say = out.append
 
     last = max(v["last_closed"] for v in info.values())
@@ -445,14 +455,16 @@ def main() -> None:
         + "; ".join(f"{STATES[i]} {'yes' if v else 'no'}" for i, v in det_differs.items()))
 
     say("\n## Caveats\n")
-    say("- In ml/data/daily the close is almost always equal to the same bar's open (see the data table), "
-        "so `close` is a start-of-bar price, not a daily close. High and low cover the hours after it. "
-        "This affects ATR14 and `break`, and live OANDA values were not compared.")
+    stale = [p for p, v in info.items() if v["median_abs_close_open_over_range"] < 0.05]
+    if stale:
+        say(f"- In {len(stale)} of {len(info)} files the close is almost always equal to the same bar's open, "
+            "so `close` is a start-of-bar price, not a daily close. This affects ATR14 and `break`.")
+    say("- Live OANDA CHOPPY_TREND values were not compared; parity is against the repo's ER code on these CSVs.")
     say("- The shuffled controls remove volatility clustering (see the volatility tables), so they are an "
         "imperfect null. Test 2 does not use them.")
-    n = write_jsonl(data, tags, OUT_DIR / "state_telemetry.jsonl")
-    say(f"- Telemetry: {n} rows in ml/out/state_gate/state_telemetry.jsonl")
-    (OUT_DIR / "gate0_report.md").write_text("\n".join(out) + "\n")
+    n = write_jsonl(data, tags, out_dir / "state_telemetry.jsonl", source)
+    say(f"- Telemetry: {n} rows in {out_dir.name}/state_telemetry.jsonl")
+    (out_dir / "gate0_report.md").write_text("\n".join(out) + "\n")
     print("\n".join(out))
 
 

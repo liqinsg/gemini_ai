@@ -1,5 +1,7 @@
 # Gate 0 report: FX state machine v0.2.0
 
+Data source: `ml/data/daily`
+
 ## Data
 
 12 pairs, 2021-12-31 to 2026-12-02 tagged. Latest closed bar: **2026-12-02**, 31 days before 2027-01-02. **DATA NEEDS REFRESHING.**
@@ -139,6 +141,7 @@ Sensitivity across all 20 offsets (not part of the rule):
 
 ## Caveats
 
-- In ml/data/daily the close is almost always equal to the same bar's open (see the data table), so `close` is a start-of-bar price, not a daily close. High and low cover the hours after it. This affects ATR14 and `break`, and live OANDA values were not compared.
+- In 12 of 12 files the close is almost always equal to the same bar's open, so `close` is a start-of-bar price, not a daily close. This affects ATR14 and `break`.
+- Live OANDA CHOPPY_TREND values were not compared; parity is against the repo's ER code on these CSVs.
 - The shuffled controls remove volatility clustering (see the volatility tables), so they are an imperfect null. Test 2 does not use them.
-- Telemetry: 15348 rows in ml/out/state_gate/state_telemetry.jsonl
+- Telemetry: 15348 rows in state_gate/state_telemetry.jsonl
